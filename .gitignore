@@ -1,0 +1,12 @@
+node_modules/
+.next/
+out/
+*.log
+.DS_Store
+*.tsbuildinfo
+demo-store/dist/
+.vercel
+
+# Secrets: every env file is ignored except the template.
+.env*
+!.env.example

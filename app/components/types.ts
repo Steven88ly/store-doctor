@@ -1,0 +1,65 @@
+/** Client-side shapes of the /api/audit and /api/snapshot responses. */
+
+export type Severity = "critical" | "major" | "minor";
+
+export interface FindingEvidence {
+  url: string;
+  selector?: string;
+  measured: string;
+  tier: 1 | 2;
+}
+
+export interface Finding {
+  id: string;
+  check: string;
+  severity: Severity;
+  title: string;
+  detail: string;
+  evidence: FindingEvidence[];
+  affectedUrls: string[];
+  pageType: string;
+  impact: number;
+  impactReason: string;
+  fixKind: string | null;
+  status: string;
+}
+
+export interface FixDiff {
+  findingId: string;
+  kind: string;
+  target: string;
+  before: string;
+  after: string;
+  source: "model" | "deterministic";
+  note: string;
+  approved: boolean;
+  verified: boolean;
+}
+
+export interface AuditResponse {
+  url: string;
+  mode: "agent" | "raw";
+  pagesCrawled: number;
+  pages: string[];
+  pagesUnreachable: string[];
+  findings: Finding[];
+  summary: string[];
+  explanations: Record<string, string>;
+  fixes: FixDiff[];
+  renderAvailable: boolean;
+  warnings: string[];
+}
+
+/** One finding's presence on one page, as sent to /api/snapshot. */
+export interface PageMark {
+  n: number;
+  selector?: string;
+  severity: Severity;
+  title: string;
+}
+
+export interface SnapshotResponse {
+  html: string;
+  located: number[];
+  pageLevel: number[];
+}
