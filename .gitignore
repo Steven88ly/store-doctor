@@ -10,3 +10,9 @@ demo-store/dist/
 # Secrets: every env file is ignored except the template.
 .env*
 !.env.example
+
+# Personal / process notes — kept locally, not part of the repo.
+HANDOFF_TO_CLAUDE.md
+PROMPTS.md
+PLAN.md
+DEMO.md
