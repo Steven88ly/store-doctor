@@ -75,3 +75,36 @@ describe("applyReverifyResults", () => {
     expect(out[1].status).toBe("reopened");
   });
 });
+
+describe("reverifyFindings — never claims a fix it can't see (closing the loop honestly)", () => {
+  it("returns exactly one 'unverified' result when the page won't re-fetch", async () => {
+    const results = await reverifyFindings([finding({})], async () => {
+      throw new Error("network down");
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0].outcome).toBe("unverified");
+    expect(results[0].fixed).toBe(false);
+  });
+
+  it("a Tier 2 finding without a render is unverified, not fixed", async () => {
+    const perf = finding({
+      check: "performance",
+      title: "Slow largest contentful paint",
+      evidence: [{ url: `${BASE}/products/blue-hoodie`, measured: "LCP 5.2s", tier: 2 }],
+    });
+    const [r] = await reverifyFindings([perf], async (url) => parsePageFacts(RED_TEE_HTML, url));
+    expect(r.outcome).toBe("unverified");
+  });
+
+  it("an unchanged page keeps its outcome 'still-there' with fresh evidence", async () => {
+    const [r] = await reverifyFindings([finding({})], async (url) => parsePageFacts(BLUE_HOODIE_HTML, url));
+    expect(r.outcome).toBe("still-there");
+    expect(r.evidence?.[0].measured).toBe("no meta description");
+  });
+
+  it("applyReverifyResults maps unverified to fixed-unverified, never fixed-verified", () => {
+    const a = finding({});
+    const [out] = applyReverifyResults([a], [{ findingId: a.id, fixed: false, outcome: "unverified", note: "x" }]);
+    expect(out.status).toBe("fixed-unverified");
+  });
+});

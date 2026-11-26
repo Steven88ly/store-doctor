@@ -225,11 +225,20 @@ function productMeta(name, price) {
   return `Shop the ${name} from ${STORE_NAME}, made for Canadian outdoors. $${price} CAD, free shipping over $100 and easy 30-day returns.`;
 }
 
+/**
+ * The "merchant fixed it" variant (re-verify demo): the beanie's link
+ * points at the scarf that actually exists. Everything else — the
+ * missing meta, the 2 MB hero, the alt text — is left as it was.
+ */
+let FIXED = false;
+
 function productDescriptionHtml(handle, name, specific) {
   const link =
-    handle === "wool-beanie"
-      ? ` Pair it with our <a href="${PLANTED.brokenLinkTarget}">Merino Scarf</a> for the full winter set.`
-      : "";
+    handle !== "wool-beanie"
+      ? ""
+      : FIXED
+        ? ` Pair it with our <a href="/products/wool-scarf">Herringbone Wool Scarf</a> for the full winter set.`
+        : ` Pair it with our <a href="${PLANTED.brokenLinkTarget}">Merino Scarf</a> for the full winter set.`;
   return `<p>${esc(specific)}${link}</p>
 <p>Like everything at ${esc(STORE_NAME)}, the ${esc(name)} is chosen to be repaired rather than replaced, and it is backed by our workshop in Montreal. If anything fails in normal use, send it back and we will fix it or swap it.</p>`;
 }
@@ -356,8 +365,9 @@ function validate() {
 
 // ---------------------------------------------------------------- build
 
-export function buildDemoStore(outDir, origin) {
+export function buildDemoStore(outDir, origin, { fixed = false } = {}) {
   if (!/^https?:\/\/[^/]+$/.test(origin ?? "")) throw new Error(`buildDemoStore needs an origin like https://host, got ${origin}`);
+  FIXED = fixed;
   validate();
   fs.rmSync(outDir, { recursive: true, force: true });
   const write = (rel, data) => {
@@ -407,7 +417,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       ? process.env.VERCEL_PROJECT_PRODUCTION_URL
       : process.env.VERCEL_URL;
   const origin = process.argv[3] ?? (vercelHost ? `https://${vercelHost}` : "http://127.0.0.1:4321");
-  const { pages } = buildDemoStore(out, origin);
+  // DEMO_STORE_FIXED=1 builds the "merchant published the fix" variant.
+  const fixed = process.env.DEMO_STORE_FIXED === "1";
+  const { pages } = buildDemoStore(out, origin, { fixed });
+  if (fixed) console.log("Variant: FIXED (broken link corrected)");
   const hero = fs.statSync(path.join(out, PLANTED.heroImage.slice(1))).size;
   console.log(`Built ${STORE_NAME}: ${pages} pages for ${origin} → ${out} (hero ${(hero / 1048576).toFixed(2)} MB)`);
 }

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FindingCard } from "./FindingCard";
 import { StorePreview } from "./StorePreview";
-import type { AuditResponse, Finding, PageMark } from "./types";
+import type { AuditResponse, Finding, PageMark, VerifyState } from "./types";
 
 /**
  * The audit workspace: store preview on the left, ranked report on
@@ -13,10 +13,14 @@ import type { AuditResponse, Finding, PageMark } from "./types";
 
 const norm = (u: string) => u.replace(/\/+$/, "");
 
-/** Marks for one page: one per evidence item there, else page-level. */
-function marksFor(page: string, findings: Finding[]): PageMark[] {
+/**
+ * Marks for one page: one per evidence item there, else page-level.
+ * Findings verified fixed get no pin — the live page no longer has them.
+ */
+function marksFor(page: string, findings: Finding[], hidden: Set<string> = new Set()): PageMark[] {
   const out: PageMark[] = [];
   findings.forEach((f, i) => {
+    if (hidden.has(f.id)) return;
     const n = i + 1;
     const here = f.evidence.filter((e) => norm(e.url) === page);
     if (here.length > 0) {
@@ -38,11 +42,24 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
     return list.length ? list : [norm(report.url)];
   }, [report]);
 
+  const [verify, setVerify] = useState<Record<string, VerifyState>>({});
+  // Bumped per page after a re-check, so the preview re-fetches the live page.
+  const [versions, setVersions] = useState<Record<string, number>>({});
+  const verifiedFixed = useMemo(
+    () =>
+      new Set(
+        Object.entries(verify)
+          .filter(([, v]) => v.state === "done" && v.outcome === "fixed")
+          .map(([id]) => id),
+      ),
+    [verify],
+  );
+
   const pageCounts = useMemo(() => {
     const m = new Map<string, number>();
-    for (const p of pages) m.set(p, new Set(marksFor(p, report.findings).map((x) => x.n)).size);
+    for (const p of pages) m.set(p, new Set(marksFor(p, report.findings, verifiedFixed).map((x) => x.n)).size);
     return m;
-  }, [pages, report.findings]);
+  }, [pages, report.findings, verifiedFixed]);
 
   const [selectedN, setSelectedN] = useState<number | null>(report.findings.length ? 1 : null);
   const [currentUrl, setCurrentUrl] = useState(() =>
@@ -51,7 +68,55 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
   const [approved, setApproved] = useState<Set<string>>(new Set());
   const cards = useRef(new Map<number, HTMLElement>());
 
-  const marks = useMemo(() => marksFor(currentUrl, report.findings), [currentUrl, report.findings]);
+  const marks = useMemo(
+    () => marksFor(currentUrl, report.findings, verifiedFixed),
+    [currentUrl, report.findings, verifiedFixed],
+  );
+
+  /** Re-crawl the finding's pages on the live store and record the outcome. */
+  const reverify = useCallback(
+    async (f: Finding) => {
+      setVerify((v) => ({ ...v, [f.id]: { state: "checking" } }));
+      try {
+        const res = await fetch("/api/reverify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            storeUrl: report.url,
+            findings: [
+              {
+                id: f.id,
+                check: f.check,
+                title: f.title,
+                severity: f.severity,
+                evidence: f.evidence.slice(0, 5),
+                affectedUrls: f.affectedUrls.slice(0, 5),
+              },
+            ],
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error ?? `Re-check failed (${res.status})`);
+        const r = (data.results as { findingId: string; outcome: "fixed" | "still-there" | "unverified"; note: string; evidence?: Finding["evidence"] }[]).find(
+          (x) => x.findingId === f.id,
+        );
+        if (!r) throw new Error("Re-check returned no result.");
+        setVerify((v) => ({
+          ...v,
+          [f.id]: { state: "done", outcome: r.outcome, note: r.note, evidence: r.evidence, at: data.checkedAt },
+        }));
+        // Show the live page as it is now.
+        setVersions((prev) => {
+          const next = { ...prev };
+          for (const u of f.affectedUrls) next[norm(u)] = (next[norm(u)] ?? 0) + 1;
+          return next;
+        });
+      } catch (err) {
+        setVerify((v) => ({ ...v, [f.id]: { state: "error", error: err instanceof Error ? err.message : "Re-check failed." } }));
+      }
+    },
+    [report.url],
+  );
 
   // Select from the report: jump the preview to the finding's page
   // unless the current page already shows it.
@@ -114,6 +179,7 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
           pageCounts={pageCounts}
           currentUrl={currentUrl}
           marks={marks}
+          version={versions[currentUrl] ?? 0}
           selectedN={selectedN}
           onPageChange={onPageChange}
           onSelect={selectFromPreview}
@@ -149,8 +215,13 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                 fix={report.fixes.find((d) => d.findingId === f.id)}
                 approved={approved.has(f.id)}
                 selected={selectedN === n}
+                verify={verify[f.id]}
                 onSelect={() => selectFromReport(n)}
                 onApprove={() => setApproved(new Set([...approved, f.id]))}
+                onReverify={() => {
+                  selectFromReport(n);
+                  void reverify(f);
+                }}
               />
             );
           })}

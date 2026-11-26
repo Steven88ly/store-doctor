@@ -1,12 +1,14 @@
 "use client";
 
 import { forwardRef } from "react";
-import type { Finding, FixDiff } from "./types";
+import type { Finding, FixDiff, VerifyState } from "./types";
 
 /**
  * One ranked finding. The number chip matches the pin on the store
- * preview. Clicking the card (or "Show on store") selects it; the
- * approve button only marks approval — nothing is ever applied.
+ * preview. Clicking the card (or "Show on store") selects it. The
+ * approve button only marks approval — Store Doctor never writes to
+ * the store; "Re-verify" re-crawls the live page to prove the
+ * merchant's change worked.
  */
 
 interface Props {
@@ -16,19 +18,31 @@ interface Props {
   fix?: FixDiff;
   approved: boolean;
   selected: boolean;
+  verify?: VerifyState;
   onSelect: () => void;
   onApprove: () => void;
+  onReverify: () => void;
 }
 
+const OUTCOME_LABEL = {
+  fixed: "Fixed — verified on the live store",
+  "still-there": "Still there — re-opened",
+  unverified: "Couldn't verify",
+} as const;
+
 export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
-  { n, finding: f, explanation, fix, approved, selected, onSelect, onApprove },
+  { n, finding: f, explanation, fix, approved, selected, verify, onSelect, onApprove, onReverify },
   ref,
 ) {
   const pages = f.affectedUrls.length;
+  const done = verify?.state === "done" ? verify : null;
+  const outcome = done?.outcome ?? null;
+  // Still there: show the fresh evidence from the re-check.
+  const evidence = outcome === "still-there" && done?.evidence?.length ? done.evidence : f.evidence;
   return (
     <article
       ref={ref}
-      className={`card finding ${f.severity}${selected ? " selected" : ""}`}
+      className={`card finding ${f.severity}${selected ? " selected" : ""}${outcome === "fixed" ? " verified" : ""}`}
       onClick={onSelect}
       aria-current={selected ? "true" : undefined}
     >
@@ -39,28 +53,48 @@ export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
         <span className={`badge ${f.severity}`}>{f.severity}</span>
         <h3>{f.title}</h3>
       </div>
+
+      {done && (
+        <p className={`verify-status ${done.outcome}`} role="status">
+          <strong>{OUTCOME_LABEL[done.outcome]}</strong>
+          <span className="small"> — {done.note}</span>
+          {done.at && <span className="small muted"> ({new Date(done.at).toLocaleTimeString()})</span>}
+        </p>
+      )}
+
       <p>{explanation ?? f.detail}</p>
       <p className="muted small">
         Impact {f.impact} — {f.impactReason}. Affects {pages} page{pages === 1 ? "" : "s"}.
       </p>
       <ul className="evidence">
-        {f.evidence.slice(0, 3).map((e, i) => (
+        {evidence.slice(0, 3).map((e, i) => (
           <li key={i}>
             <span className="ev-url">{e.url.replace(/^https?:\/\//, "")}</span>
             {e.selector ? <code> {e.selector}</code> : null} — <strong>{e.measured}</strong> (Tier {e.tier})
           </li>
         ))}
       </ul>
-      <button
-        type="button"
-        className="secondary small"
-        onClick={(ev) => {
-          ev.stopPropagation();
-          onSelect();
-        }}
-      >
-        Show on store
-      </button>
+
+      <div className="card-actions" onClick={(ev) => ev.stopPropagation()}>
+        <button type="button" className="secondary small" onClick={onSelect}>
+          Show on store
+        </button>
+        <button
+          type="button"
+          className="secondary small"
+          onClick={onReverify}
+          disabled={verify?.state === "checking"}
+          aria-busy={verify?.state === "checking"}
+        >
+          {verify?.state === "checking" ? "Re-checking the live page…" : outcome ? "Re-verify again" : "Re-verify on live store"}
+        </button>
+      </div>
+      {verify?.state === "error" && (
+        <p className="warning small" role="alert">
+          {verify.error}
+        </p>
+      )}
+
       {fix && (
         <div className="fix" onClick={(ev) => ev.stopPropagation()}>
           <div className="diff">
@@ -70,8 +104,8 @@ export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
           <p className="muted small">{fix.note}</p>
           {approved ? (
             <p className="small">
-              Approved — re-verification runs on the next audit. A fix that can&apos;t be verified is
-              reported as unverified, never as done.
+              Approved. Store Doctor never writes to your store — publish the change in Shopify, then
+              Re-verify to prove it worked.
             </p>
           ) : (
             <button type="button" className="secondary small" onClick={onApprove}>

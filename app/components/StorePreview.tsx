@@ -18,6 +18,8 @@ interface Props {
   pageCounts: Map<string, number>;
   currentUrl: string;
   marks: PageMark[];
+  /** Bumped after a re-verify: re-fetch the live page instead of using the cache. */
+  version: number;
   selectedN: number | null;
   onPageChange: (url: string) => void;
   onSelect: (n: number) => void;
@@ -51,7 +53,7 @@ const numbersOf = (el: Element) =>
     .map(Number)
     .filter((n) => Number.isInteger(n) && n > 0);
 
-export function StorePreview({ pages, pageCounts, currentUrl, marks, selectedN, onPageChange, onSelect }: Props) {
+export function StorePreview({ pages, pageCounts, currentUrl, marks, version, selectedN, onPageChange, onSelect }: Props) {
   const cache = useRef(new Map<string, SnapshotResponse>());
   const frame = useRef<HTMLIFrameElement>(null);
   const [snap, setSnap] = useState<SnapshotResponse | null>(null);
@@ -65,7 +67,7 @@ export function StorePreview({ pages, pageCounts, currentUrl, marks, selectedN, 
   const marksKey = marks.map((m) => `${m.n}:${m.selector ?? ""}`).join("|");
   useEffect(() => {
     let cancelled = false;
-    const key = `${currentUrl}#${marksKey}`;
+    const key = `${currentUrl}#${version}#${marksKey}`;
     const cached = cache.current.get(key);
     setError(null);
     setHidden([]);
@@ -96,7 +98,7 @@ export function StorePreview({ pages, pageCounts, currentUrl, marks, selectedN, 
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUrl, marksKey]);
+  }, [currentUrl, marksKey, version]);
 
   /** Place pins at each marked element's document position. */
   const layout = useCallback(() => {
@@ -247,7 +249,7 @@ export function StorePreview({ pages, pageCounts, currentUrl, marks, selectedN, 
         ) : (
           <iframe
             ref={frame}
-            key={`${currentUrl}#${marksKey}`}
+            key={`${currentUrl}#${version}#${marksKey}`}
             title={`Preview of ${label(currentUrl)}`}
             sandbox="allow-same-origin"
             referrerPolicy="no-referrer"

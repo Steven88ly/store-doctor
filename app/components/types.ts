@@ -58,6 +58,18 @@ export interface PageMark {
   title: string;
 }
 
+/** Re-verify state for one finding (POST /api/reverify). */
+export type VerifyState =
+  | { state: "checking" }
+  | { state: "error"; error: string }
+  | {
+      state: "done";
+      outcome: "fixed" | "still-there" | "unverified";
+      note: string;
+      evidence?: FindingEvidence[];
+      at: string;
+    };
+
 export interface SnapshotResponse {
   html: string;
   located: number[];

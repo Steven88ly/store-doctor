@@ -173,3 +173,11 @@ label.small { display: block; margin-bottom: -8px; color: var(--muted); }
 @media (max-width: 760px) {
   main { padding: 32px 16px; }
 }
+
+/* ---- re-verify ---- */
+.card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px; }
+.verify-status { border-radius: 8px; padding: 8px 12px; margin: 8px 0; font-size: 14px; }
+.verify-status.fixed { background: #f0fdf4; border: 1px solid #86efac; color: #14532d; }
+.verify-status.still-there { background: #fef2f2; border: 1px solid #fca5a5; color: #7f1d1d; }
+.verify-status.unverified { background: var(--bg); border: 1px solid var(--border); color: var(--text); }
+.finding.verified { border-left-color: #15803d; }
