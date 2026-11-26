@@ -33,6 +33,9 @@ export class ModelRateLimitError extends Error {
  * OpenAI chat-completions call. Server-side only — the key never
  * leaves the server. gpt-4o-mini by default (see .env.example).
  */
+export const MODEL_MAX_TOKENS = 1500;
+export const MODEL_TIMEOUT_MS = 30_000;
+
 export function createOpenAICall(apiKey: string, model = "gpt-4o-mini"): ModelCall {
   return async ({ system, user, json }) => {
     const res = await fetch("https://api.openai.com/v1/chat/completions", {
@@ -48,7 +51,10 @@ export function createOpenAICall(apiKey: string, model = "gpt-4o-mini"): ModelCa
           { role: "user", content: user },
         ],
         ...(json ? { response_format: { type: "json_object" } } : {}),
+        // Bounded cost per call; the summary + explanations fit easily.
+        max_tokens: MODEL_MAX_TOKENS,
       }),
+      signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
     });
     if (res.status === 401 || res.status === 403) throw new ModelAuthError();
     if (res.status === 429) {

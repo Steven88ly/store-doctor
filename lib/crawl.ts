@@ -10,12 +10,16 @@
 
 import * as cheerio from "cheerio";
 import type { PageType } from "./report";
+import { readCapped } from "./readCapped";
+import { BlockedUrlError, crawlPolicy, safeFetch, type UrlPolicy } from "./urlGuard";
 import { pageTypeOf } from "./report";
 
 export const USER_AGENT = "StoreDoctor/0.1 (store audit; +https://example.com/store-doctor)";
 export const FETCH_TIMEOUT_MS = 10_000;
 export const MIN_INTERVAL_MS = 1000;
 export const MAX_IMAGE_SIZE_CHECKS = 20;
+/** A single page larger than this is reported, not buffered (memory guard). */
+export const MAX_PAGE_BYTES = 5 * 1024 * 1024;
 
 export interface ImageFact {
   src: string;
@@ -79,24 +83,63 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The fetch implementation is injectable so tests can run against a
  * local fixture server without touching the network.
  */
+/** Thrown instead of making a request once the audit was cancelled. */
+export class CancelledError extends Error {
+  constructor() {
+    super("Audit cancelled.");
+    this.name = "CancelledError";
+  }
+}
+
 export class PoliteFetcher {
   private lastAt = 0;
+  private count = 0;
+  private fetchFn: typeof fetch;
 
+  /**
+   * @param policy which URLs may be requested, checked on every redirect
+   *   hop. Defaults to crawlPolicy(origin of the first URL fetched): the
+   *   audited store, vetted at the route, plus public URLs only.
+   * @param signal aborts the whole audit (client went away): no request
+   *   is started after it fires, and in-flight ones are cancelled.
+   */
   constructor(
-    private fetchFn: typeof fetch = fetch,
+    fetchFn: typeof fetch = fetch,
     private minIntervalMs: number = MIN_INTERVAL_MS,
     private timeoutMs: number = FETCH_TIMEOUT_MS,
-  ) {}
+    private policy?: UrlPolicy,
+    private signal?: AbortSignal,
+  ) {
+    // Count every request that actually goes out — redirect hops and
+    // retries included — for the audit's request budget.
+    this.fetchFn = (input, init) => {
+      this.count++;
+      return fetchFn(input, init);
+    };
+  }
+
+  /** Requests sent so far (every hop and retry). */
+  get requestCount(): number {
+    return this.count;
+  }
 
   async fetch(url: string, init?: RequestInit): Promise<Response> {
+    if (this.signal?.aborted) throw new CancelledError();
     const now = Date.now();
     const wait = this.minIntervalMs - (now - this.lastAt);
     if (wait > 0) await sleep(wait);
+    this.policy ??= crawlPolicy(new URL(url).origin);
     try {
       const res = await this.fetchWithTimeout(url, init);
       this.lastAt = Date.now();
       return res;
     } catch (err) {
+      // A refused URL is a decision, not a glitch: never retry it.
+      // Nor a cancelled audit.
+      if (err instanceof BlockedUrlError || this.signal?.aborted) {
+        this.lastAt = Date.now();
+        throw this.signal?.aborted ? new CancelledError() : err;
+      }
       // One retry after 2s (AGENT.md §9). Auth failures never retry.
       if (err instanceof Response && (err.status === 401 || err.status === 403)) throw err;
       await sleep(2000);
@@ -107,12 +150,17 @@ export class PoliteFetcher {
   }
 
   private async fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
-    const res = await this.fetchFn(url, {
-      ...init,
-      headers: { "User-Agent": USER_AGENT, ...(init?.headers ?? {}) },
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    return res;
+    return safeFetch(
+      url,
+      {
+        ...init,
+        headers: { "User-Agent": USER_AGENT, ...(init?.headers ?? {}) },
+        signal: this.signal
+          ? AbortSignal.any([AbortSignal.timeout(this.timeoutMs), this.signal])
+          : AbortSignal.timeout(this.timeoutMs),
+      },
+      { fetchFn: this.fetchFn, policy: this.policy! },
+    );
   }
 }
 
@@ -314,9 +362,18 @@ export async function staticFetch(
     return unreachableFacts(url, err instanceof Error ? err.message : "fetch failed");
   }
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     return unreachableFacts(url, `HTTP ${res.status}`);
   }
-  const html = await res.text();
+  const type = res.headers.get("content-type");
+  if (type && !/text\/html|application\/xhtml/i.test(type)) {
+    await res.body?.cancel().catch(() => {});
+    return unreachableFacts(url, `not an HTML page (${type.split(";")[0]})`);
+  }
+  const html = await readCapped(res, MAX_PAGE_BYTES);
+  if (html === null) {
+    return unreachableFacts(url, `page too large (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`);
+  }
   const facts = parsePageFacts(html, url);
   return facts;
 }
@@ -361,13 +418,19 @@ export async function resolveImageSizes(
   fetcher: PoliteFetcher,
   /** Per-audit cache: an image shown on many pages is HEADed once. */
   cache: Map<string, number | null> = new Map(),
+  /** At most this many new HEAD requests (the audit's remaining budget). */
+  maxRequests: number = MAX_IMAGE_SIZE_CHECKS,
 ): Promise<PageFacts> {
   const targets = facts.images.slice(0, MAX_IMAGE_SIZE_CHECKS);
+  let sent = 0;
   for (const img of targets) {
     if (cache.has(img.src)) {
       img.sizeBytes = cache.get(img.src) ?? null;
       continue;
     }
+    // Out of budget: leave the size unknown (never flagged), uncached.
+    if (sent >= maxRequests) continue;
+    sent++;
     cache.set(img.src, null);
     try {
       const res = await fetcher.fetch(img.src, { method: "HEAD" });

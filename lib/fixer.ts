@@ -20,6 +20,7 @@
 import type { PageFacts } from "./crawl";
 import type { Finding } from "./report";
 import type { ModelCall } from "./model";
+import { hasLinkOrMarkup, hasNumberWord } from "./textGuards";
 
 export const FIXER_SYSTEM_PROMPT = `You write store fixes. One rule: you may only use facts from the product data given to you. Never invent a material, a benefit, a number, or a claim that is not in the input. If the input does not support a sentence, leave it out.
 
@@ -95,6 +96,22 @@ export function validateExpansion(expanded: string, productFacts: string): strin
   return violations;
 }
 
+/**
+ * Guard for model-written meta descriptions. The prompt carries
+ * store-controlled page text, so the draft is untrusted output: a
+ * store (or anything injected into its page) could steer it toward a
+ * link, markup, or a claim. Plain text only, 120–160 chars, no URLs,
+ * domains, emails or markup, and no number or proper noun the page
+ * didn't already contain (validateExpansion). Returns violations.
+ */
+export function validateMetaDraft(draft: string, pageText: string): string[] {
+  const v: string[] = [];
+  if (draft.length < 120 || draft.length > 160) v.push(`length ${draft.length} outside 120–160`);
+  if (hasLinkOrMarkup(draft)) v.push("contains a link, domain, email or markup");
+  if (hasNumberWord(draft)) v.push("contains a spelled-out number");
+  return [...v, ...validateExpansion(draft, pageText)];
+}
+
 function humanizeFilename(src: string): string {
   const base = src.split("/").pop()?.split("?")[0] ?? "";
   return base
@@ -156,8 +173,9 @@ export async function generateFixes(
             user: JSON.stringify({ task: "meta-description", title: page.title, content: page.text.slice(0, 500) }),
             json: true,
           });
-          const parsed = JSON.parse(raw) as { text?: string };
-          if (parsed.text && parsed.text.length >= 120 && parsed.text.length <= 160) {
+          const parsed = JSON.parse(raw) as { text?: unknown };
+          const sourceText = [page.title, page.text.slice(0, 500)].filter(Boolean).join(" ");
+          if (typeof parsed.text === "string" && validateMetaDraft(parsed.text, sourceText).length === 0) {
             after = parsed.text;
             source = "model";
           } else {
@@ -196,6 +214,9 @@ export async function generateFixes(
           const parsed = JSON.parse(raw) as { text?: string };
           if (parsed.text) {
             const violations = validateExpansion(parsed.text, productFacts);
+            // Spelled-out numbers and links slip past the token guard.
+            if (hasNumberWord(parsed.text)) violations.push("spelled-out number");
+            if (hasLinkOrMarkup(parsed.text)) violations.push("link or markup");
             if (violations.length === 0) {
               after = parsed.text;
               source = "model";

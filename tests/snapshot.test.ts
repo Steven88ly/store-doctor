@@ -156,3 +156,24 @@ describe("fetchSnapshotHtml — guarded fetch", () => {
     expect(await fetchSnapshotHtml("https://shop.example/", gone)).toEqual({ ok: false, error: "The store returned HTTP 404." });
   });
 });
+
+describe("sanitizeSnapshot — store can't forge our pins (review N11)", () => {
+  it("strips data-sd attributes and sd-* ids/classes the store supplies", () => {
+    const out = sanitizeSnapshot(
+      `<html><head></head><body><p data-sd="1,2" data-sd-x="y" id="sd-layer" class="sd-pin keep">x</p></body></html>`,
+      ORIGIN,
+    );
+    const $ = cheerio.load(out);
+    const p = $("p");
+    expect(p.attr("data-sd")).toBeUndefined();
+    expect(p.attr("data-sd-x")).toBeUndefined();
+    expect(p.attr("id")).toBeUndefined();
+    expect(p.attr("class")).toBe("keep");
+  });
+
+  it("then only locateMarks can add data-sd", () => {
+    const html = sanitizeSnapshot(`<html><head></head><body><h1 data-sd="9">A</h1></body></html>`, ORIGIN);
+    const r = locateMarks(html, ORIGIN, [{ n: 2, selector: "h1" }]);
+    expect(cheerio.load(r.html)("h1").attr("data-sd")).toBe("2");
+  });
+});

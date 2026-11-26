@@ -18,7 +18,8 @@
 
 import * as cheerio from "cheerio";
 import { USER_AGENT, FETCH_TIMEOUT_MS } from "./crawl";
-import { parseStoreUrl } from "./urlGuard";
+import { BlockedUrlError, parseStoreUrl, publicOnly, safeFetchWithUrl } from "./urlGuard";
+import { readCapped } from "./readCapped";
 
 export const SNAPSHOT_MAX_BYTES = 3 * 1024 * 1024;
 
@@ -39,6 +40,18 @@ export function sanitizeSnapshot(html: string, pageUrl: string): string {
     for (const name of Object.keys(el.attribs)) {
       const lower = name.toLowerCase();
       const value = el.attribs[name] ?? "";
+      // Our pin markers are ours alone: a store can't plant fake pins
+      // or hide the real ones (review N11).
+      if (lower.startsWith("data-sd") || (lower === "id" && /^sd-/i.test(value))) {
+        delete el.attribs[name];
+        continue;
+      }
+      if (lower === "class" && /(^|\s)sd-/i.test(value)) {
+        const kept = value.split(/\s+/).filter((c) => c && !/^sd-/i.test(c)).join(" ");
+        if (kept) el.attribs[name] = kept;
+        else delete el.attribs[name];
+        continue;
+      }
       if (lower.startsWith("on")) {
         delete el.attribs[name];
       } else if (URL_ATTRS.has(lower) && /(java|vb)script\s*:/i.test(value.replace(/[\s\u0000-\u001f]/g, ""))) {
@@ -153,45 +166,32 @@ export function locateMarks(html: string, pageUrl: string, marks: Mark[]): Locat
 
 export type SnapshotFetch = { ok: true; html: string; finalUrl: string } | { ok: false; error: string };
 
-const MAX_REDIRECTS = 3;
-
 /**
- * One page fetch for the preview. Redirects are followed by hand so
- * every hop goes back through the public-URL guard — fetch's own
- * redirect following would let a public URL bounce to an internal one.
+ * One page fetch for the preview, through safeFetch: every redirect
+ * hop goes back through the public-URL guard before it's requested.
  */
 export async function fetchSnapshotHtml(url: string, fetchFn: typeof fetch = fetch): Promise<SnapshotFetch> {
-  let current = url;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const guard = parseStoreUrl(current);
-    if (!guard.ok) return { ok: false, error: guard.error };
-    let res: Response;
-    try {
-      res = await fetchFn(guard.url.href, {
-        redirect: "manual",
-        headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-    } catch {
-      return { ok: false, error: "Couldn't reach the store." };
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) return { ok: false, error: `The store returned HTTP ${res.status}.` };
-      current = new URL(loc, guard.url).href;
-      continue;
-    }
-    if (!res.ok) return { ok: false, error: `The store returned HTTP ${res.status}.` };
-    if (!/text\/html|application\/xhtml/i.test(res.headers.get("content-type") ?? "")) {
-      return { ok: false, error: "That page isn't HTML." };
-    }
-    const declared = Number(res.headers.get("content-length") ?? 0);
-    if (declared > SNAPSHOT_MAX_BYTES) return { ok: false, error: "Preview too large" };
-    const html = await res.text();
-    if (Buffer.byteLength(html, "utf8") > SNAPSHOT_MAX_BYTES) return { ok: false, error: "Preview too large" };
-    return { ok: true, html, finalUrl: guard.url.href };
+  const guard = parseStoreUrl(url);
+  if (!guard.ok) return { ok: false, error: guard.error };
+  let res: Response;
+  let finalUrl: string;
+  try {
+    ({ res, finalUrl } = await safeFetchWithUrl(
+      guard.url.href,
+      { headers: { "User-Agent": USER_AGENT, Accept: "text/html" }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
+      { fetchFn, policy: publicOnly },
+    ));
+  } catch (err) {
+    if (err instanceof BlockedUrlError) return { ok: false, error: err.message };
+    return { ok: false, error: "Couldn't reach the store." };
   }
-  return { ok: false, error: "Too many redirects." };
+  if (!res.ok) return { ok: false, error: `The store returned HTTP ${res.status}.` };
+  if (!/text\/html|application\/xhtml/i.test(res.headers.get("content-type") ?? "")) {
+    return { ok: false, error: "That page isn't HTML." };
+  }
+  const html = await readCapped(res, SNAPSHOT_MAX_BYTES);
+  if (html === null) return { ok: false, error: "Preview too large" };
+  return { ok: true, html, finalUrl };
 }
 
 function escapeAttr(s: string): string {

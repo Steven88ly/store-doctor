@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { clientIp, makeRateLimiter, parseStoreUrl } from "@/lib/urlGuard";
+import { assertResolvesPublic, clientIp, makeRateLimiter, parseStoreUrl, rejectCrossSite } from "@/lib/urlGuard";
 import { fetchSnapshotHtml, locateMarks, sanitizeSnapshot } from "@/lib/snapshot";
 
 /**
@@ -26,6 +26,10 @@ export async function POST(req: Request) {
   if (rateLimited(clientIp(req))) {
     return NextResponse.json({ error: "Too many requests — try again in a minute." }, { status: 429 });
   }
+  // JSON only, same-site only (CSRF): a cross-site form can't drive audits.
+  const crossSite = rejectCrossSite(req);
+  if (crossSite) return NextResponse.json({ error: crossSite.error }, { status: crossSite.status });
+
   let body: z.infer<typeof Body>;
   try {
     body = Body.parse(await req.json());
@@ -34,6 +38,8 @@ export async function POST(req: Request) {
   }
   const parsed = parseStoreUrl(body.url);
   if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
+  const resolved = await assertResolvesPublic(parsed.url.hostname);
+  if (!resolved.ok) return NextResponse.json({ error: resolved.error }, { status: 400 });
 
   const fetched = await fetchSnapshotHtml(parsed.url.href);
   if (!fetched.ok) return NextResponse.json({ error: fetched.error }, { status: 502 });

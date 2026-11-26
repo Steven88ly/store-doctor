@@ -7,6 +7,7 @@
 
 import * as cheerio from "cheerio";
 import { PoliteFetcher } from "./crawl";
+import { readCapped } from "./readCapped";
 
 export const MAX_PAGES = 50;
 export const HOMEPAGE_FALLBACK_CAP = 20;
@@ -20,56 +21,137 @@ export interface DiscoveryResult {
   warnings: string[];
   /** The parsed robots.txt, so later requests (link checks) obey it too. */
   rules: RobotsRules;
+  /** robots.txt disallows the store URL itself — nothing may be crawled. */
+  blockedByRobots?: boolean;
 }
 
+/** The rules that apply to us, after group selection (RFC 9309). */
 export interface RobotsRules {
   disallowed: string[];
+  allowed?: string[];
 }
 
+/** Our product token, matched case-insensitively against User-agent lines. */
+const OUR_AGENT = "storedoctor";
+/** RFC 9309 §2.5: crawlers must parse at least 500 KiB. */
+export const ROBOTS_MAX_BYTES = 500 * 1024;
+
+/**
+ * RFC 9309 parsing: stacked User-agent lines share one rule group; a
+ * group naming StoreDoctor beats the * group; empty Disallow is a no-op.
+ */
 export function parseRobotsTxt(txt: string): RobotsRules {
-  const disallowed: string[] = [];
-  let inWildcard = false;
-  for (const rawLine of txt.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const [key, ...rest] = line.split(":");
-    const value = rest.join(":").trim();
-    const k = key.trim().toLowerCase();
+  type Group = { agents: string[]; allow: string[]; disallow: string[] };
+  const groups: Group[] = [];
+  let current: Group | null = null;
+  let lastWasAgent = false;
+  for (const rawLine of txt.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const idx = line.indexOf(":");
+    if (idx < 0) continue;
+    const k = line.slice(0, idx).trim().toLowerCase();
+    const value = line.slice(idx + 1).trim();
     if (k === "user-agent") {
-      inWildcard = value === "*";
-    } else if (k === "disallow" && inWildcard && value) {
-      disallowed.push(value);
+      if (!current || !lastWasAgent) {
+        current = { agents: [], allow: [], disallow: [] };
+        groups.push(current);
+      }
+      current.agents.push(value.toLowerCase());
+      lastWasAgent = true;
+      continue;
     }
+    lastWasAgent = false;
+    if (!current || !value) continue;
+    if (k === "disallow") current.disallow.push(value);
+    else if (k === "allow") current.allow.push(value);
   }
-  return { disallowed };
+  const ours = groups.filter((g) => g.agents.some((a) => a !== "*" && OUR_AGENT.includes(a.replace(/\/.*$/, ""))));
+  const chosen = ours.length > 0 ? ours : groups.filter((g) => g.agents.includes("*"));
+  return {
+    disallowed: chosen.flatMap((g) => g.disallow),
+    allowed: chosen.flatMap((g) => g.allow),
+  };
 }
 
+/** Does a robots pattern (with * and $) match this path+query? */
+function patternMatches(pattern: string, target: string): boolean {
+  const anchored = pattern.endsWith("$");
+  const body = anchored ? pattern.slice(0, -1) : pattern;
+  const re = body
+    .split("*")
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${re}${anchored ? "$" : ""}`).test(target);
+}
+
+/** Longest matching rule wins; Allow wins a tie; no match = allowed. */
 export function isAllowed(url: string, rules: RobotsRules): boolean {
-  let path = "/";
+  let target: string;
   try {
-    path = new URL(url).pathname;
+    const u = new URL(url);
+    target = u.pathname + u.search;
   } catch {
     return false;
   }
-  return !rules.disallowed.some((d) => d !== "/" && path.startsWith(d));
+  let best = -1;
+  let allowed = true;
+  for (const d of rules.disallowed) {
+    if (patternMatches(d, target) && d.length > best) {
+      best = d.length;
+      allowed = false;
+    }
+  }
+  for (const a of rules.allowed ?? []) {
+    if (patternMatches(a, target) && a.length >= best) {
+      best = a.length;
+      allowed = true;
+    }
+  }
+  return allowed;
 }
 
+/**
+ * RFC 9309 §2.3.1: 4xx means no robots.txt (crawl freely); 5xx or an
+ * unreachable server means assume complete disallow. Reads at most
+ * 500 KiB — anything past that is ignored, not buffered.
+ */
 export async function fetchRobots(
   origin: string,
   fetcher: PoliteFetcher,
 ): Promise<RobotsRules> {
+  const disallowAll: RobotsRules = { disallowed: ["/"] };
+  let res: Response;
   try {
-    const res = await fetcher.fetch(`${origin}/robots.txt`);
-    if (!res.ok) return { disallowed: [] };
-    return parseRobotsTxt(await res.text());
+    res = await fetcher.fetch(`${origin}/robots.txt`);
   } catch {
-    // No robots.txt (or unreachable) = no restrictions.
-    return { disallowed: [] };
+    return disallowAll;
   }
+  if (res.status >= 500) return disallowAll;
+  if (!res.ok) return { disallowed: [] };
+  return parseRobotsTxt(await readPrefix(res, ROBOTS_MAX_BYTES));
+}
+
+/** First maxBytes of a body as text; the rest is never downloaded. */
+async function readPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < maxBytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  await reader.cancel().catch(() => {});
+  return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, maxBytes));
 }
 
 /** Child sitemaps followed from a sitemap index (Shopify ships ~4–6). */
 export const MAX_CHILD_SITEMAPS = 5;
+/** A sitemap (or homepage, in the fallback) bigger than this is skipped, not buffered. */
+export const SITEMAP_MAX_BYTES = 5 * 1024 * 1024;
 
 function parseSitemapXml(xml: string, origin: string): string[] {
   const urls: string[] = [];
@@ -110,7 +192,8 @@ function parseSitemapIndex(xml: string, origin: string): string[] {
 async function sitemapPages(origin: string, fetcher: PoliteFetcher): Promise<string[]> {
   const res = await fetcher.fetch(`${origin}/sitemap.xml`);
   if (!res.ok) return [];
-  const xml = await res.text();
+  const xml = await readCapped(res, SITEMAP_MAX_BYTES);
+  if (xml === null) return [];
   const children = parseSitemapIndex(xml, origin);
   if (children.length === 0) return parseSitemapXml(xml, origin);
   const pages: string[] = [];
@@ -118,7 +201,10 @@ async function sitemapPages(origin: string, fetcher: PoliteFetcher): Promise<str
     if (pages.length >= MAX_PAGES) break;
     try {
       const r = await fetcher.fetch(child);
-      if (r.ok) pages.push(...parseSitemapXml(await r.text(), origin));
+      if (r.ok) {
+        const childXml = await readCapped(r, SITEMAP_MAX_BYTES);
+        if (childXml !== null) pages.push(...parseSitemapXml(childXml, origin));
+      }
     } catch {
       // A broken child sitemap just contributes nothing.
     }
@@ -148,6 +234,12 @@ export async function discoverPages(
 
   const rules = await fetchRobots(origin, fetcher);
 
+  // The merchant asked crawlers not to visit this URL: stop here,
+  // before even the sitemap is requested.
+  if (!isAllowed(storeUrl, rules)) {
+    return { pages: [], skippedByRobots: [normalizeUrl(storeUrl)], source: "sitemap", warnings, rules, blockedByRobots: true };
+  }
+
   // Try the sitemap.
   try {
     {
@@ -175,7 +267,7 @@ export async function discoverPages(
 
   warnings.push("No sitemap found — discovering pages from homepage links.");
   const homeRes = await fetcher.fetch(storeUrl);
-  const homeHtml = await homeRes.text();
+  const homeHtml = (await readCapped(homeRes, SITEMAP_MAX_BYTES)) ?? "";
   const $ = cheerio.load(homeHtml);
   const pages: string[] = [normalizeUrl(storeUrl)];
   $("a[href]").each((_, el) => {

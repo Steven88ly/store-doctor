@@ -18,6 +18,7 @@ import {
   type PageFacts,
 } from "./crawl";
 import { discoverPages, isAllowed, MAX_PAGES } from "./discover";
+import { crawlPolicy } from "./urlGuard";
 import { renderPage, type RenderFacts } from "./render";
 import { runAllCheckers } from "./checkers/index";
 import { rankFindings, type Finding } from "./report";
@@ -63,7 +64,24 @@ export interface AuditDeps {
   skipRender?: boolean;
   minIntervalMs?: number;
   onProgress?: (msg: string) => void;
+  /** Hard cap on requests to the store and its links (default MAX_REQUESTS). */
+  maxRequests?: number;
+  /** Stop crawling/checking after this long (default AUDIT_DEADLINE_MS). */
+  deadlineMs?: number;
+  /** The client went away: stop sending requests. */
+  signal?: AbortSignal;
 }
+
+/**
+ * Per-audit request budget. The demo store needs ~120; at 1 req/s this
+ * cap keeps the worst case inside the 300 s function limit with room
+ * for synthesis, however many links a store has.
+ */
+export const MAX_REQUESTS = 240;
+/** Crawling + link checks stop here, leaving time for synthesis/render. */
+export const AUDIT_DEADLINE_MS = 250_000;
+/** Share of the budget held back for link checks (broken links are critical). */
+const LINK_CHECK_RESERVE = 0.3;
 
 export class AuditError extends Error {
   constructor(message: string) {
@@ -117,11 +135,29 @@ export async function runAudit(
 
   // The polite fetcher is created first so discovery is rate-limited
   // like the rest of the crawl.
-  const fetcher = new PoliteFetcher(fetchFn, deps.minIntervalMs ?? 1000);
+  const fetcher = new PoliteFetcher(
+    fetchFn,
+    deps.minIntervalMs ?? 1000,
+    undefined,
+    // Every request (and redirect hop): the audited store or public URLs.
+    crawlPolicy(base.origin),
+    deps.signal,
+  );
+  const budget = deps.maxRequests ?? MAX_REQUESTS;
+  const deadline = Date.now() + (deps.deadlineMs ?? AUDIT_DEADLINE_MS);
+  const outOfTime = () => Date.now() >= deadline;
+  const checkCancelled = () => {
+    if (deps.signal?.aborted) throw new AuditError("Audit cancelled.");
+  };
 
   // 1. Discover pages (sitemap first, homepage links as fallback).
   progress("Discovering pages…");
   const discovery = await discoverPages(storeUrl, fetcher);
+  if (discovery.blockedByRobots) {
+    throw new AuditError(
+      "This store's robots.txt asks crawlers not to visit it (or couldn't be read), so Store Doctor won't audit it.",
+    );
+  }
   warnings.push(...discovery.warnings);
   if (discovery.skippedByRobots.length > 0) {
     warnings.push(
@@ -132,16 +168,30 @@ export async function runAudit(
   const pageUrls = discovery.pages.slice(0, maxPages);
   progress(`Discovered ${pageUrls.length} pages.`);
 
-  // 2. Crawl Tier 1, politely.
+  // 2. Crawl Tier 1, politely — within the request budget and deadline.
+  // Hitting a limit skips work; it never turns into a finding.
   const pages: PageFacts[] = [];
   const homepageLinks = new Set<string>();
   const imageSizeCache = new Map<string, number | null>();
+  const linkReserve = Math.floor(budget * LINK_CHECK_RESERVE);
+  const crawlRoom = () => budget - fetcher.requestCount - linkReserve;
+  let crawlStop: string | null = null;
   for (let i = 0; i < pageUrls.length; i++) {
+    checkCancelled();
+    if (outOfTime()) {
+      crawlStop = "time limit";
+      break;
+    }
+    if (crawlRoom() < 1) {
+      crawlStop = "request budget";
+      break;
+    }
     const url = pageUrls[i];
     progress(`Crawling ${i + 1}/${pageUrls.length}: ${url}`);
     let facts = await staticFetch(url, fetcher);
-    if (!facts.unreachable) {
-      facts = await resolveImageSizes(facts, fetcher, imageSizeCache);
+    checkCancelled(); // a cancelled fetch looks "unreachable" — don't record it
+    if (!facts.unreachable && crawlRoom() > 0) {
+      facts = await resolveImageSizes(facts, fetcher, imageSizeCache, crawlRoom());
     }
     pages.push(facts);
     if (facts.pageType === "home") {
@@ -167,8 +217,36 @@ export async function runAudit(
     queued.add(l.href);
     return true;
   });
+  if (crawlStop) {
+    warnings.push(
+      `Stopped after crawling ${pages.length} of ${pageUrls.length} pages — ${crawlStop} reached. Uncrawled pages aren't reported.`,
+    );
+  }
+
+  // Internal links first (a broken one is critical), then external,
+  // one at a time so the budget and deadline hold mid-way.
+  toCheck.sort((a, b) => Number(b.internal) - Number(a.internal));
   progress(`Checking ${toCheck.length} links…`);
-  const checked = await checkLinkStatuses(toCheck, fetcher);
+  const checked: typeof toCheck = [];
+  let linkStop: string | null = null;
+  for (const link of toCheck) {
+    checkCancelled();
+    if (outOfTime()) {
+      linkStop = "time limit";
+      break;
+    }
+    if (fetcher.requestCount >= budget) {
+      linkStop = "request budget";
+      break;
+    }
+    checked.push(...(await checkLinkStatuses([link], fetcher)));
+  }
+  checkCancelled();
+  if (linkStop) {
+    warnings.push(
+      `Checked ${checked.length} of ${toCheck.length} links — ${linkStop} reached. Unchecked links aren't reported as broken.`,
+    );
+  }
   for (const c of checked) uniqueLinks.set(c.href, { status: c.status ?? 0, ok: c.ok ?? false });
   for (const page of pages) {
     for (const link of page.links) {
@@ -184,7 +262,10 @@ export async function runAudit(
   const renders = new Map<string, RenderFacts>();
   let renderAvailable = false;
   let renderUnavailableReason: string | undefined;
-  if (!deps.skipRender) {
+  checkCancelled();
+  if (!deps.skipRender && outOfTime()) {
+    warnings.push("Tier 2 render skipped — time limit reached; report uses Tier 1 facts only.");
+  } else if (!deps.skipRender) {
     const keyPages = pickKeyPages(pages.filter((p) => !p.unreachable));
     for (const page of keyPages) {
       progress(`Rendering ${page.url}…`);

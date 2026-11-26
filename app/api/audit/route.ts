@@ -1,6 +1,14 @@
 import { NextResponse } from "next/server";
 import { runAudit, AuditError } from "@/lib/orchestrator";
-import { clientIp, makeRateLimiter, parseStoreUrl } from "@/lib/urlGuard";
+import {
+  assertResolvesPublic,
+  clientIp,
+  makeHostLock,
+  makeRateLimiter,
+  parseStoreUrl,
+  rejectCrossSite,
+  safeErrorLabel,
+} from "@/lib/urlGuard";
 
 /**
  * HTTP boundary: POST /api/audit (AGENT.md §2, §10). Accepts a store
@@ -17,6 +25,7 @@ import { clientIp, makeRateLimiter, parseStoreUrl } from "@/lib/urlGuard";
 export const maxDuration = 300;
 
 const rateLimited = makeRateLimiter(10, 60_000);
+const storeLock = makeHostLock();
 
 export async function POST(req: Request) {
   if (rateLimited(clientIp(req))) {
@@ -25,6 +34,10 @@ export async function POST(req: Request) {
       { status: 429 },
     );
   }
+
+  // JSON only, same-site only (CSRF): a cross-site form can't drive audits.
+  const crossSite = rejectCrossSite(req);
+  if (crossSite) return NextResponse.json({ error: crossSite.error }, { status: crossSite.status });
 
   let body: unknown;
   try {
@@ -38,14 +51,33 @@ export async function POST(req: Request) {
   }
   const parsed = parsedUrl.url;
 
+  // The name must not resolve to a private address (DNS rebinding).
+  const resolved = await assertResolvesPublic(parsed.hostname);
+  if (!resolved.ok) {
+    return NextResponse.json({ error: resolved.error }, { status: 400 });
+  }
+
+  // One audit per store at a time — politeness toward the merchant.
+  const release = storeLock.acquire(parsed.hostname);
+  if (!release) {
+    return NextResponse.json(
+      { error: "An audit of this store is already running — try again when it finishes." },
+      { status: 409 },
+    );
+  }
+
   try {
-    const report = await runAudit(parsed.href);
+    // req.signal fires when the client disconnects: stop crawling then.
+    const report = await runAudit(parsed.href, { signal: req.signal });
     return NextResponse.json(report);
   } catch (err) {
     if (err instanceof AuditError) {
       return NextResponse.json({ error: err.message }, { status: 422 });
     }
-    console.error("audit failed", err);
+    // Class/code only: messages can carry store URLs or page content.
+    console.error("audit failed:", safeErrorLabel(err));
     return NextResponse.json({ error: "Audit failed — try again." }, { status: 500 });
+  } finally {
+    release();
   }
 }

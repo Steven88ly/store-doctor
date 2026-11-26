@@ -34,7 +34,7 @@ export function structureChecker(pages: PageFacts[]): Finding[] {
           check: "structure",
           severity: "major",
           title: `${h1s.length} h1 headings on one page`,
-          detail: `A page should have exactly one h1. Multiple h1s split the page's topic — "${h1s[0].text}" vs "${h1s[1].text}".`,
+          detail: `A page should have exactly one h1. Multiple h1s split the page's topic — "${h1s[0].text.slice(0, 60)}" vs "${h1s[1].text.slice(0, 60)}".`,
           evidence: h1s.slice(0, 3).map((h) => ({
             url: page.url,
             selector: "h1",

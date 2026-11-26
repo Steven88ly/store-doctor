@@ -35,7 +35,9 @@ export function perfChecker(
           severity: pageType === "product" ? "critical" : "major",
           title: "JavaScript error on the page",
           detail: `The page throws a JavaScript error in a real browser. Something in the theme or an app is broken for visitors.`,
-          evidence: [{ url, measured: err.slice(0, 120), tier: 2 }],
+          // Quoted: it's text the store's code produced, not a measurement
+          // (the synthesizer's number guard ignores quoted store text).
+          evidence: [{ url, measured: `"${err.slice(0, 120).replace(/"/g, "'")}"`, tier: 2 }],
           affectedUrls: [url],
           pageType,
           linkedFromHomepage: false,

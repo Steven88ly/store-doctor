@@ -14,6 +14,8 @@
  * stays honest without pulling in Playwright's full types.
  */
 
+import { crawlPolicy } from "./urlGuard";
+
 export interface RenderFacts {
   url: string;
   tier: 2;
@@ -70,6 +72,36 @@ export interface RenderOptions {
 const MOBILE_VIEWPORT = { width: 390, height: 844 };
 const DESKTOP_VIEWPORT = { width: 1440, height: 900 };
 
+/**
+ * Chromium flags. The sandbox stays ON: the render executes the
+ * store's JavaScript, and --no-sandbox would turn any Chromium bug
+ * into code execution on our server. Containers that genuinely can't
+ * sandbox opt out explicitly with PLAYWRIGHT_NO_SANDBOX=1.
+ */
+export function renderLaunchArgs(): string[] {
+  return process.env.PLAYWRIGHT_NO_SANDBOX === "1" ? ["--no-sandbox"] : [];
+}
+
+/** Service workers could fetch outside page-level routing — block them. */
+export const RENDER_CONTEXT_OPTIONS = { serviceWorkers: "block" as const };
+
+/**
+ * Every request the rendered page makes (subresources, fetch/XHR,
+ * redirects) is checked like the crawler's: the audited store's origin
+ * or a public URL. data:/blob: stay local to the page. Hostname-level
+ * only — a public name resolving privately is the documented residual.
+ */
+export function renderRequestAllowed(requestUrl: string, storeOrigin: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(requestUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol === "data:" || u.protocol === "blob:") return true;
+  return crawlPolicy(storeOrigin)(u);
+}
+
 /* Minimal Playwright shapes used by this file. */
 interface PWPage {
   goto: (url: string, opts: unknown) => Promise<unknown>;
@@ -79,9 +111,16 @@ interface PWPage {
   close: () => Promise<void>;
   on: (event: string, fn: (...args: never[]) => void) => void;
 }
+interface PWRoute {
+  request: () => { url: () => string };
+  continue: () => Promise<void>;
+  abort: () => Promise<void>;
+}
 interface PWContext {
   newPage: () => Promise<PWPage>;
   close: () => Promise<void>;
+  route: (pattern: string, handler: (route: PWRoute) => Promise<void>) => Promise<void>;
+  routeWebSocket?: (pattern: RegExp, handler: (ws: { close: () => Promise<void> }) => void) => Promise<void>;
 }
 interface PWBrowser {
   newContext: (opts: unknown) => Promise<PWContext>;
@@ -184,14 +223,23 @@ export async function renderPage(
 
   let browser: PWBrowser | null = null;
   try {
-    browser = await chromium.launch({ args: ["--no-sandbox"] });
+    browser = await chromium.launch({ args: renderLaunchArgs() });
     const origin = new URL(url).origin;
+    // Same request policy as the crawler, on every request the page makes.
+    const lockDown = async (ctx: PWContext) => {
+      await ctx.route("**/*", (route) =>
+        renderRequestAllowed(route.request().url(), origin) ? route.continue() : route.abort(),
+      );
+      // No WebSockets: they'd bypass HTTP routing.
+      await ctx.routeWebSocket?.(/.*/, (ws) => void ws.close());
+    };
     const consoleErrors: string[] = [];
     let pageWeightBytes = 0;
     let imageBytes = 0;
     let thirdPartyScriptCount = 0;
 
-    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT, ...RENDER_CONTEXT_OPTIONS });
+    await lockDown(context);
     const page = await context.newPage();
     page.on("console", (msg: { type: () => string; text: () => string }) => {
       if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 300));
@@ -231,7 +279,8 @@ export async function renderPage(
     const metrics = await page.evaluate(metricsScript);
 
     // Mobile pass: same page at 390px, overflow + screenshot only.
-    const mobileContext = await browser.newContext({ viewport: MOBILE_VIEWPORT });
+    const mobileContext = await browser.newContext({ viewport: MOBILE_VIEWPORT, ...RENDER_CONTEXT_OPTIONS });
+    await lockDown(mobileContext);
     const mobilePage = await mobileContext.newPage();
     await mobilePage.goto(url, { waitUntil: "networkidle", timeout: timeoutMs });
     await mobilePage.waitForTimeout(1000);

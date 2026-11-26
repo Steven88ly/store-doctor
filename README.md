@@ -97,7 +97,7 @@ only sees `/password`.
 ## Security / trust line
 
 - API key server-side only — never in client code, never committed to git.
-- URL validated (`lib/urlGuard.ts`): http(s) only, no credentials,
+- URL validated (`lib/urlGuard.ts`, `lib/ipRanges.ts`): http(s) only, no credentials,
   public hostnames only — private, loopback, link-local and IPv6
   local addresses are rejected (SSRF guard). Rate-limited per IP:
   audit 10/min, preview snapshots 60/min.
@@ -111,53 +111,117 @@ only sees `/password`.
 - The fixer cannot express a write: it produces diffs for approval.
   There is no `editStore` tool. Description expansion is guarded —
   a new number or proper noun is rejected before it reaches a diff.
-- No store data in logs; nothing but checker findings reaches the model.
+- No store data in logs. Only checker findings reach the synthesizer,
+  but findings quote store text (link text, headings), so that text is
+  treated as untrusted: capped, labelled, and every output sentence is
+  mechanically checked (see the threat model).
 - Tests never touch a real live merchant store — local fixture server
   only (tests/fixtures.ts).
 - See `SPEC.md` for the full checklist.
 
 ## Threat model (short version — this is the SPEC.md checkbox)
 
-Assets: the LLM API key, the audited store's public data, the
-generated report.
-- **Key leak** (key in client bundle, git history, or logs) → keys live
-  server-side only, in env vars; `.gitignore` covers `.env*`; a
-  pre-commit secrets scan (OWASP `secrets-scan`) runs before every push.
-- **SSRF via the URL input** (auditing `http://169.254.169.254/` or
-  localhost to probe internal services) → the route rejects private,
-  loopback, and link-local hostnames; only public http(s) URLs pass.
-- **Abuse / cost** (someone spams the audit endpoint, or points it
-  at a victim's store to hammer it) → rate limit per IP, 50-page cap,
-  1 req/sec polite crawl, robots.txt respected, 10s per-page timeout.
-- **Hostile store HTML in the preview** (the workspace shows each
-  audited page; a store could ship script, event handlers or
-  `javascript:` links aimed at the person running the audit) → three
-  layers: `lib/snapshot.ts` strips scripts, frames, `on*` handlers,
-  `javascript:` URLs, meta refresh and form actions; injects a CSP
-  (`script-src 'none'`, `base-uri` pinned to the store's origin); and
-  the page renders in `<iframe srcdoc sandbox="allow-same-origin">`
-  with no `allow-scripts`, so a missed vector still can't execute.
-  Evidence is located by comparing resolved URLs, never by building a
-  CSS selector from input.
-- **SSRF via redirects** → `/api/snapshot` follows redirects by hand
-  (max 3) and re-runs the public-URL guard on every hop.
-  *Known gaps (next security pass):* the guard checks hostnames, not
-  resolved IPs (DNS rebinding), and the crawler's fetches still follow
-  redirects automatically.
-- **Hallucinated findings** (the core risk of the product — a false
-  "your checkout is broken" destroys merchant trust) → three layers:
-  checkers measure deterministically, every finding carries evidence,
-  the synthesizer's numbers are mechanically guarded.
-- **Prompt injection via store content** (a store page that tries to
-  make the synthesizer emit instructions or links) → the model only
-  ever sees checker findings, never raw HTML; the fixer output is
-  validated (description expansion guard); rendered HTML is escaped.
-- **Malicious store / huge crawl** (a store with 10,000 pages, or a
-  page that never finishes loading) → 50-page cap, per-page timeout,
-  unreachable pages become findings instead of killing the audit.
+Assets: the LLM API key, the server's network position (it must never
+become a proxy into private networks), the audited store's goodwill
+(politeness), and the trustworthiness of the report.
+
+- **Key leak** → the key lives only in server env vars (`OPENAI_API_KEY`,
+  read in `lib/orchestrator.ts`), never in the client bundle (no
+  `NEXT_PUBLIC_` vars; checked in `.next/static`); `.gitignore` ignores
+  every `.env*` except the template. Secrets scan of the tree and full
+  git history: clean (see the security pass below). There is no
+  pre-commit hook — run the `secrets-scan` skill before pushing.
+- **SSRF** (making our server request `169.254.169.254`, localhost or a
+  private network) → every request — crawl, link checks, image sizes,
+  previews, and the Tier 2 browser — goes through one policy: the
+  audited store's origin or a public URL. Public = not in any IANA
+  special-use range (`lib/ipRanges.ts`, CIDR math, IPv4 + IPv6 incl.
+  IPv4-mapped/compatible and NAT64) and not an internal name
+  (`localhost.`, `*.internal`, single-label…). Redirects are followed by
+  hand and every hop re-checked (`safeFetch` in `lib/urlGuard.ts`). At
+  each API boundary the store's name must also *resolve* only to public
+  addresses (DNS rebinding).
+- **Hostile store HTML in the preview** → `lib/snapshot.ts` strips
+  scripts, frames, `on*` handlers, `javascript:` URLs, meta refresh,
+  form actions and our own pin markers; injects a CSP (`script-src
+  'none'`, `base-uri` pinned to the store); renders in
+  `<iframe srcdoc sandbox="allow-same-origin">` with no `allow-scripts`.
+- **Prompt injection via store text** (link text, headings, console
+  errors reach the synthesizer as quoted evidence; page text reaches the
+  fixer) → prompts mark quoted text as untrusted data and are capped
+  (top 40 findings, 200 chars per string, `max_tokens`, 30 s timeout);
+  every output sentence is mechanically checked: numbers must be
+  checker-measured (numbers inside quoted store text don't count),
+  and links, domains, emails, markup and spelled-out statistics are
+  dropped. Fixer drafts get the same checks plus the
+  no-new-facts guard; failures fall back to deterministic drafts.
+- **Abuse / politeness** → per-IP rate limits (audit 10/min, preview
+  60/min), one audit per store at a time, JSON-only same-site POSTs
+  (CSRF), RFC 9309 robots.txt (wildcards, Allow, our own UA group,
+  5xx = disallow all, `Disallow: /` ends the audit), 50-page cap,
+  1 req/s, a 240-request budget and a 250 s deadline per audit (hitting
+  either skips work with a warning — it never creates a finding), 5 MB
+  page/sitemap caps, client disconnect stops the crawl.
+- **Hallucinated findings** → checkers measure deterministically, every
+  finding carries evidence, the synthesizer can't add explanations for
+  findings that don't exist.
+- **Tier 2 browser** (runs the store's JavaScript) → Chromium sandbox on
+  (`PLAYWRIGHT_NO_SANDBOX=1` is an explicit opt-out), every request
+  routed through the same URL policy, service workers and WebSockets
+  blocked.
+- **App hardening** → `frame-ancestors 'none'` + `X-Frame-Options`,
+  `nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, no
+  `X-Powered-By`; errors are logged by class/code only (no store data).
 - **Out of scope for the demo:** live Admin API writes, vision-model
-  alt text, contrast checking from rendered styles, multi-user
-  isolation, scheduled re-audits (all v2, see SPEC.md).
+  alt text, contrast checking, multi-user isolation, scheduled
+  re-audits (all v2, see SPEC.md).
+
+### Security pass — Nov 26, 2026
+
+Reviewed with the OWASP `code-review-security`, `api-security-review`,
+`secrets-scan`, `sca-audit` and `llm-risk-assess` skills. Every fix
+landed test-first.
+
+| # | Finding | Status | Test |
+|---|---|---|---|
+| 1 | Crawler followed redirects → SSRF | Fixed | `tests/safeFetch.test.ts` |
+| 2 | Link checks / image HEADs could target private IPs | Fixed (same policy) | `tests/safeFetch.test.ts` |
+| 3 | Hostname blocklist gaps (`localhost.`, `100.64/10`, NAT64, `.internal`…) | Fixed | `tests/urlGuard.test.ts` |
+| 4 | DNS rebinding (name → private IP) | Fixed at API boundary | `tests/urlGuard.test.ts` |
+| 5 | Unbounded bodies (pages, sitemaps, robots, previews) | Fixed | `tests/crawlLimits.test.ts`, `tests/robots.test.ts` |
+| 6 | Many concurrent audits of one store | Fixed (per-host lock) | `tests/urlGuard.test.ts` |
+| 7 | No request budget / deadline / cancel | Fixed | `tests/budget.test.ts` |
+| 8 | robots.txt: `Disallow: /` ignored, no wildcards/Allow/UA group, 5xx = allow | Fixed | `tests/robots.test.ts` |
+| 9 | CSRF on JSON APIs (text/plain form POST) | Fixed | `tests/urlGuard.test.ts` |
+| 10 | Raw errors in logs | Fixed | `tests/urlGuard.test.ts` |
+| 11 | Fixer meta draft steerable by page text | Fixed | `tests/fixer.test.ts` |
+| 12 | Synthesizer: injected text, planted numbers, number words, prompt size | Fixed | `tests/synthesize.test.ts` |
+| 13 | Number guard dropped every sentence ending in a number | Fixed (bug found on the way) | `tests/synthesize.test.ts` |
+| 14 | Tier 2: `--no-sandbox`, unrestricted requests | Fixed | `tests/renderSecurity.test.ts` |
+| 15 | Store could forge/hide preview pins (`data-sd`, `#sd-layer`) | Fixed | `tests/snapshot.test.ts` |
+| 16 | No app security headers | Fixed | `tests/headers.test.ts` |
+| 17 | Rate-limiter map never pruned | Fixed | `tests/urlGuard.test.ts` |
+
+**Accepted risks (with reason):**
+- *DNS can change between our check and the connection* (time-of-check
+  gap). Closing it needs connect-time IP pinning (an undici `Agent` with
+  a guarded `lookup`) — post-demo. Hostname and redirect checks still apply.
+- *`/api/snapshot` fetches any public page*, not only audited ones:
+  rate-limited, public-only, one request per call, sanitized. Binding
+  it to audited origins needs signed tokens — post-demo.
+- *Preview loads the store's images/CSS in the viewer's browser* (a
+  tracking pixel sees the viewer's IP). It's the store being audited,
+  referrer is off; a strict `img-src` would break most previews.
+- *Description expansion can't catch lowercase invented claims*
+  ("waterproof"): numbers, proper nouns, number words and links are
+  caught; the draft is labelled and never applied without approval.
+- *Rate limits and the per-store lock are per server instance*
+  (in-memory). Fine for a demo; production wants a shared store or
+  Vercel WAF rate limiting.
+- *Dependencies:* `npm audit` 9 → 2. zod 3 → 4 and vitest 2 → 5 (with
+  vite 8) upgraded. Remaining: `postcss` (high) via `next` (moderate) —
+  build-time only, processes only our own CSS; the fix needs Next 16, a
+  framework major not taken on demo day.
 
 ## Files
 
