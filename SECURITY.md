@@ -44,8 +44,12 @@ become a proxy into private networks), the audited store's goodwill
   timeout). Every output sentence is checked mechanically: numbers must
   have been measured by a checker (numbers inside quoted store text
   don't count), and links, domains, emails, markup and spelled-out
-  statistics are dropped. Fixer drafts get the same checks plus a
-  no-new-facts guard, and fall back to deterministic drafts on failure.
+  statistics are dropped. A claim guard (`lib/claimGuard.ts`) also drops
+  any sentence raising an issue topic (checkout, shipping, security,
+  speed…) that no finding supports — the summary is held to the whole
+  report, each explanation to its own finding. Fixer drafts get the
+  same checks plus a no-new-facts guard, and fall back to deterministic
+  drafts on failure.
 - **Abuse and politeness** → per-IP rate limits (audit 10/min, preview
   60/min, re-verify 20/min), one audit per store at a time, JSON-only
   same-site POSTs (CSRF protection), RFC 9309 robots.txt handling

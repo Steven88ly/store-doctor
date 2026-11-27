@@ -32,8 +32,9 @@ fix worked.
   the store.
 - **AI that can't invent findings.** The checkers do all the
   measuring. The model only groups and explains, and its output is
-  checked mechanically: a sentence citing a number no checker measured,
-  a link, or markup is dropped. Without an API key the app runs in a
+  checked mechanically: a sentence is dropped if it cites a number no
+  checker measured, contains a link or markup, or raises an issue no
+  checker found (no "your checkout is broken" on a healthy store). Without an API key the app runs in a
   labelled raw-findings mode.
 - **Polite by design.** robots.txt is respected (RFC 9309), the crawl
   runs at 1 request/second with a 50-page cap and a per-audit request

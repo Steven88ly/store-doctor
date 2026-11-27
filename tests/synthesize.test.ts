@@ -56,6 +56,7 @@ describe("groupFindings", () => {
 describe("measuredNumbers + stripUnverifiedNumbers", () => {
   it("keeps numbers the checkers measured", () => {
     const f = finding({
+      check: "performance", // as perfChecker emits it (the claim guard checks this)
       title: "Slow page: LCP 4.1s",
       detail: "LCP is 4.1s.",
       evidence: [{ url: "https://example.com/x", measured: "LCP 4.1s", tier: 2 }],
@@ -70,6 +71,7 @@ describe("measuredNumbers + stripUnverifiedNumbers", () => {
 
   it("strips a sentence citing an invented number", () => {
     const f = finding({
+      check: "performance", // as perfChecker emits it (the claim guard checks this)
       title: "Slow page: LCP 4.1s",
       detail: "LCP is 4.1s.",
       evidence: [{ url: "https://example.com/x", measured: "LCP 4.1s", tier: 2 }],
@@ -115,6 +117,7 @@ describe("rawSynthesis", () => {
 describe("synthesizeFindings", () => {
   it("guards the model's output through the number check", async () => {
     const f = finding({
+      check: "performance", // as perfChecker emits it (the claim guard checks this)
       title: "Slow page: LCP 4.1s",
       detail: "LCP is 4.1s.",
       evidence: [{ url: "https://example.com/x", measured: "LCP 4.1s", tier: 2 }],

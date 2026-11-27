@@ -19,6 +19,7 @@
 import type { Finding } from "./report";
 import type { ModelCall } from "./model";
 import { clip, hasLinkOrMarkup, hasNumberWord, withoutQuotedStoreText } from "./textGuards";
+import { stripUnsupportedClaims } from "./claimGuard";
 
 export const SYNTHESIZE_SYSTEM_PROMPT = `You are the Synthesizer of a store-audit pipeline. You explain findings that deterministic checkers already measured — you never measure anything yourself.
 
@@ -196,18 +197,26 @@ export async function synthesizeFindings(
   }
 
   const stripped: string[] = [];
+  // Two mechanical passes on every sentence: numbers must be measured
+  // (number guard), and issue topics must be backed by a finding
+  // (claim guard, eval 5) — the whole report for the summary, the
+  // finding itself for its explanation.
   const summary = (parsed.summary ?? []).slice(0, 3).map((line) => {
-    const { cleaned, dropped } = stripUnverifiedNumbers(line, findings);
-    stripped.push(...dropped);
-    return cleaned;
+    if (typeof line !== "string") return "";
+    const numbers = stripUnverifiedNumbers(line, findings);
+    const claims = stripUnsupportedClaims(numbers.cleaned, findings);
+    stripped.push(...numbers.dropped, ...claims.dropped);
+    return claims.cleaned;
   }).filter(Boolean);
   const explanations: Record<string, string> = {};
   const knownIds = new Set(findings.map((f) => f.id));
   for (const [id, text] of Object.entries(parsed.explanations ?? {})) {
     if (!knownIds.has(id) || typeof text !== "string") continue; // no explanations for invented findings
-    const { cleaned, dropped } = stripUnverifiedNumbers(text, findings);
-    stripped.push(...dropped);
-    if (cleaned) explanations[id] = cleaned;
+    const numbers = stripUnverifiedNumbers(text, findings);
+    const own = findings.filter((f) => f.id === id);
+    const claims = stripUnsupportedClaims(numbers.cleaned, own);
+    stripped.push(...numbers.dropped, ...claims.dropped);
+    if (claims.cleaned) explanations[id] = claims.cleaned;
   }
 
   return {
