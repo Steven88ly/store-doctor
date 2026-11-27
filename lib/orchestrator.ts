@@ -11,6 +11,7 @@
  */
 
 import {
+  CancelledError,
   checkLinkStatuses,
   resolveImageSizes,
   staticFetch,
@@ -56,6 +57,16 @@ export interface AuditReport {
   strippedSentences: string[];
 }
 
+/** One progress event: which phase, a message for people, optional counts. */
+export interface AuditProgress {
+  phase: "discover" | "crawl" | "links" | "render" | "analyse";
+  message: string;
+  done?: number;
+  total?: number;
+  /** The page being worked on, when there is one. */
+  url?: string;
+}
+
 export interface AuditDeps {
   fetchFn?: typeof fetch;
   renderPageFn?: (url: string) => Promise<RenderFacts>;
@@ -63,7 +74,8 @@ export interface AuditDeps {
   maxPages?: number;
   skipRender?: boolean;
   minIntervalMs?: number;
-  onProgress?: (msg: string) => void;
+  /** Live progress for the UI (streamed by /api/audit). */
+  onProgress?: (p: AuditProgress) => void;
   /** Hard cap on requests to the store and its links (default MAX_REQUESTS). */
   maxRequests?: number;
   /** Stop crawling/checking after this long (default AUDIT_DEADLINE_MS). */
@@ -111,7 +123,20 @@ export function pickKeyPages(pages: PageFacts[]): PageFacts[] {
   return picked;
 }
 
-export async function runAudit(
+/**
+ * Run a full audit. A cancelled audit (client disconnected) always
+ * surfaces as an AuditError, wherever in the pipeline it stopped.
+ */
+export async function runAudit(storeUrl: string, deps: AuditDeps = {}): Promise<AuditReport> {
+  try {
+    return await runAuditSteps(storeUrl, deps);
+  } catch (err) {
+    if (err instanceof CancelledError) throw new AuditError("Audit cancelled.");
+    throw err;
+  }
+}
+
+async function runAuditSteps(
   storeUrl: string,
   deps: AuditDeps = {},
 ): Promise<AuditReport> {
@@ -151,7 +176,7 @@ export async function runAudit(
   };
 
   // 1. Discover pages (sitemap first, homepage links as fallback).
-  progress("Discovering pages…");
+  progress({ phase: "discover", message: "Reading the sitemap and robots.txt…" });
   const discovery = await discoverPages(storeUrl, fetcher);
   if (discovery.blockedByRobots) {
     throw new AuditError(
@@ -166,7 +191,7 @@ export async function runAudit(
   }
   const disallowed = new Set(discovery.skippedByRobots);
   const pageUrls = discovery.pages.slice(0, maxPages);
-  progress(`Discovered ${pageUrls.length} pages.`);
+  progress({ phase: "discover", message: `Found ${pageUrls.length} pages to check.` });
 
   // 2. Crawl Tier 1, politely — within the request budget and deadline.
   // Hitting a limit skips work; it never turns into a finding.
@@ -187,7 +212,7 @@ export async function runAudit(
       break;
     }
     const url = pageUrls[i];
-    progress(`Crawling ${i + 1}/${pageUrls.length}: ${url}`);
+    progress({ phase: "crawl", message: `Reading page ${i + 1} of ${pageUrls.length}`, done: i + 1, total: pageUrls.length, url });
     let facts = await staticFetch(url, fetcher);
     checkCancelled(); // a cancelled fetch looks "unreachable" — don't record it
     if (!facts.unreachable && crawlRoom() > 0) {
@@ -226,7 +251,7 @@ export async function runAudit(
   // Internal links first (a broken one is critical), then external,
   // one at a time so the budget and deadline hold mid-way.
   toCheck.sort((a, b) => Number(b.internal) - Number(a.internal));
-  progress(`Checking ${toCheck.length} links…`);
+  progress({ phase: "links", message: `Checking ${toCheck.length} links…`, done: 0, total: toCheck.length });
   const checked: typeof toCheck = [];
   let linkStop: string | null = null;
   for (const link of toCheck) {
@@ -240,6 +265,7 @@ export async function runAudit(
       break;
     }
     checked.push(...(await checkLinkStatuses([link], fetcher)));
+    progress({ phase: "links", message: `Checking links: ${checked.length} of ${toCheck.length}`, done: checked.length, total: toCheck.length, url: link.href });
   }
   checkCancelled();
   if (linkStop) {
@@ -268,7 +294,7 @@ export async function runAudit(
   } else if (!deps.skipRender) {
     const keyPages = pickKeyPages(pages.filter((p) => !p.unreachable));
     for (const page of keyPages) {
-      progress(`Rendering ${page.url}…`);
+      progress({ phase: "render", message: "Loading the page in a headless browser…", url: page.url });
       const render = await renderPageFn(page.url);
       renders.set(page.url, render);
       if (render.available) renderAvailable = true;
@@ -287,6 +313,7 @@ export async function runAudit(
   }
 
   // 5. Run the deterministic checkers.
+  progress({ phase: "analyse", message: "Running 10 checkers and ranking findings…" });
   let findings = rankFindings(runAllCheckers(pages, renders));
 
   // 6. Follow up: a broken-link cluster (3+ on one page) gets up to
@@ -310,6 +337,7 @@ export async function runAudit(
   }
 
   // 7. Synthesize (or raw-findings mode when the model is down).
+  progress({ phase: "analyse", message: callModel ? "Writing the plain-language summary…" : "Preparing the report…" });
   let synthesis: Synthesis;
   if (callModel) {
     try {
@@ -323,6 +351,7 @@ export async function runAudit(
   }
 
   // 8. Propose fixes for the top fixable findings.
+  progress({ phase: "analyse", message: "Drafting fixes…" });
   const fixes = await generateFixes(findings, pages, callModel);
 
   return {

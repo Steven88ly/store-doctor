@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { runAudit, AuditError } from "@/lib/orchestrator";
+import { runAudit } from "@/lib/orchestrator";
+import { createAuditStream } from "@/lib/auditStream";
 import {
   assertResolvesPublic,
   clientIp,
@@ -7,12 +8,13 @@ import {
   makeRateLimiter,
   parseStoreUrl,
   rejectCrossSite,
-  safeErrorLabel,
 } from "@/lib/urlGuard";
 
 /**
  * HTTP boundary: POST /api/audit (AGENT.md §2, §10). Accepts a store
- * URL as JSON { url }, runs the audit, returns the ranked report.
+ * URL as JSON { url }, runs the audit, and streams NDJSON: progress
+ * lines while it works, then the ranked report (or an error line).
+ * Validation failures return a plain JSON error before any streaming.
  *
  * Input validation: http(s) only, public hostnames only — private
  * and loopback addresses are rejected (SSRF guard: the audit must
@@ -66,18 +68,22 @@ export async function POST(req: Request) {
     );
   }
 
-  try {
-    // req.signal fires when the client disconnects: stop crawling then.
-    const report = await runAudit(parsed.href, { signal: req.signal });
-    return NextResponse.json(report);
-  } catch (err) {
-    if (err instanceof AuditError) {
-      return NextResponse.json({ error: err.message }, { status: 422 });
+  // Stream live progress, then the report, as NDJSON (lib/auditStream.ts).
+  // req.signal fires when the client disconnects: the crawl stops then.
+  // The per-store lock is held until the stream finishes, not just
+  // until the response starts.
+  const stream = createAuditStream(async (onProgress) => {
+    try {
+      return await runAudit(parsed.href, { signal: req.signal, onProgress });
+    } finally {
+      release();
     }
-    // Class/code only: messages can carry store URLs or page content.
-    console.error("audit failed:", safeErrorLabel(err));
-    return NextResponse.json({ error: "Audit failed — try again." }, { status: 500 });
-  } finally {
-    release();
-  }
+  });
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }

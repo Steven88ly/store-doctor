@@ -6,7 +6,7 @@
  */
 
 import * as cheerio from "cheerio";
-import { PoliteFetcher } from "./crawl";
+import { CancelledError, PoliteFetcher } from "./crawl";
 import { readCapped } from "./readCapped";
 
 export const MAX_PAGES = 50;
@@ -124,7 +124,9 @@ export async function fetchRobots(
   let res: Response;
   try {
     res = await fetcher.fetch(`${origin}/robots.txt`);
-  } catch {
+  } catch (err) {
+    // A cancelled audit isn't an unreachable robots.txt.
+    if (err instanceof CancelledError) throw err;
     return disallowAll;
   }
   if (res.status >= 500) return disallowAll;

@@ -181,3 +181,27 @@ label.small { display: block; margin-bottom: -8px; color: var(--muted); }
 .verify-status.still-there { background: #fef2f2; border: 1px solid #fca5a5; color: #7f1d1d; }
 .verify-status.unverified { background: var(--bg); border: 1px solid var(--border); color: var(--text); }
 .finding.verified { border-left-color: #15803d; }
+
+/* ---- live audit loader ---- */
+.loader-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.loader-head h2 { margin: 0; overflow-wrap: anywhere; }
+.tabular { font-variant-numeric: tabular-nums; }
+.steps { list-style: none; padding: 0; margin: 20px 0 16px; display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.step { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+.step .dot {
+  width: 20px; height: 20px; border-radius: 999px; border: 1.5px solid var(--border);
+  display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: var(--card);
+}
+.step.done { color: var(--text); }
+.step.done .dot { background: var(--text); border-color: var(--text); }
+.step.current { color: var(--text); font-weight: 600; }
+.step.current .dot { border-color: var(--text); box-shadow: inset 0 0 0 4px var(--card), inset 0 0 0 10px var(--text); }
+.bar { height: 6px; border-radius: 999px; background: var(--border); overflow: hidden; position: relative; }
+.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width 300ms ease; }
+.bar.indeterminate > span { width: 30%; position: absolute; animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { 0% { left: -30%; } 100% { left: 100%; } }
+@media (prefers-reduced-motion: reduce) {
+  .bar.indeterminate > span { animation: none; left: 0; width: 100%; opacity: 0.35; }
+  .bar > span { transition: none; }
+}
+.loader-msg { margin: 14px 0 4px; overflow-wrap: anywhere; }
