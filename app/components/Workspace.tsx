@@ -42,6 +42,22 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
     return list.length ? list : [norm(report.url)];
   }, [report]);
 
+  // Tier 2: phone screenshots by page, and a one-line timing summary.
+  const shotByUrl = useMemo(
+    () => new Map((report.renders ?? []).filter((r) => r.mobileScreenshot).map((r) => [norm(r.url), r.mobileScreenshot!])),
+    [report.renders],
+  );
+  const timings = useMemo(() => {
+    const ok = (report.renders ?? []).filter((r) => r.available && typeof r.lcpMs === "number");
+    if (ok.length === 0) return null;
+    const lcps = ok.map((r) => r.lcpMs! / 1000);
+    return {
+      pages: ok.length,
+      lcpMin: Math.min(...lcps).toFixed(1),
+      lcpMax: Math.max(...lcps).toFixed(1),
+      clsMax: Math.max(...ok.map((r) => r.cls ?? 0)).toFixed(2),
+    };
+  }, [report.renders]);
   const [verify, setVerify] = useState<Record<string, VerifyState>>({});
   // Bumped per page after a re-check, so the preview re-fetches the live page.
   const [versions, setVersions] = useState<Record<string, number>>({});
@@ -186,11 +202,17 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
         />
 
         <section className="report" aria-label="Audit report">
-          {(report.summary.length > 0 || report.warnings.length > 0) && (
+          {(report.summary.length > 0 || report.warnings.length > 0 || timings) && (
             <div className="card">
               {report.summary.map((line, i) => (
                 <p key={i}>{line}</p>
               ))}
+              {timings && (
+                <p className="small">
+                  <strong>Real-browser timings</strong> across {timings.pages} key page{timings.pages === 1 ? "" : "s"}:
+                  largest content painted in {timings.lcpMin}–{timings.lcpMax}s; worst layout shift {timings.clsMax}.
+                </p>
+              )}
               {report.warnings.length > 0 && <p className="muted small">{report.warnings.join(" ")}</p>}
             </div>
           )}
@@ -212,6 +234,9 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                 n={n}
                 finding={f}
                 explanation={report.explanations[f.id]}
+                mobileShot={
+                  f.evidence.some((e) => e.tier === 2) ? shotByUrl.get(norm(f.affectedUrls[0] ?? "")) : undefined
+                }
                 fix={report.fixes.find((d) => d.findingId === f.id)}
                 approved={approved.has(f.id)}
                 selected={selectedN === n}

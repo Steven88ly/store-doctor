@@ -20,7 +20,7 @@ import {
 } from "./crawl";
 import { discoverPages, isAllowed, MAX_PAGES } from "./discover";
 import { crawlPolicy } from "./urlGuard";
-import { renderPage, type RenderFacts } from "./render";
+import { openRenderer, type RenderFacts } from "./render";
 import { runAllCheckers } from "./checkers/index";
 import { rankFindings, type Finding } from "./report";
 import {
@@ -36,6 +36,18 @@ import {
   createOpenAICall,
   type ModelCall,
 } from "./model";
+
+/** What the UI needs from a Tier 2 render — no raw DOM text. */
+export interface RenderSummary {
+  url: string;
+  available: boolean;
+  lcpMs: number | null;
+  cls: number | null;
+  tbtMs: number | null;
+  pageWeightBytes: number | null;
+  mobileOverflow: boolean;
+  mobileScreenshot?: string;
+}
 
 export interface AuditReport {
   url: string;
@@ -53,6 +65,8 @@ export interface AuditReport {
   fixes: FixDiff[];
   renderAvailable: boolean;
   renderUnavailableReason?: string;
+  /** Tier 2 measurements per rendered page (numbers + mobile screenshot). */
+  renders: RenderSummary[];
   warnings: string[];
   strippedSentences: string[];
 }
@@ -92,6 +106,9 @@ export interface AuditDeps {
 export const MAX_REQUESTS = 240;
 /** Crawling + link checks stop here, leaving time for synthesis/render. */
 export const AUDIT_DEADLINE_MS = 250_000;
+/** Tier 2 render gets at most this long, and must end this long after the audit started. */
+export const RENDER_BUDGET_MS = 75_000;
+const RENDER_HARD_END_MS = 255_000;
 /** Share of the budget held back for link checks (broken links are critical). */
 const LINK_CHECK_RESERVE = 0.3;
 
@@ -151,12 +168,12 @@ async function runAuditSteps(
   }
 
   const fetchFn = deps.fetchFn ?? fetch;
-  const renderPageFn = deps.renderPageFn ?? renderPage;
   const callModel = deps.callModel ?? makeModelCall();
   const maxPages = deps.maxPages ?? MAX_PAGES;
   const progress = deps.onProgress ?? (() => {});
   const warnings: string[] = [];
   const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
 
   // The polite fetcher is created first so discovery is rate-limited
   // like the rest of the crawl.
@@ -292,20 +309,48 @@ async function runAuditSteps(
   if (!deps.skipRender && outOfTime()) {
     warnings.push("Tier 2 render skipped — time limit reached; report uses Tier 1 facts only.");
   } else if (!deps.skipRender) {
+    // One browser for the whole audit (launching is the slow part),
+    // unless a test injected its own render function.
+    const renderer = deps.renderPageFn
+      ? { render: deps.renderPageFn, close: async () => {} }
+      : await openRenderer(storeUrl);
+    const renderEnd = Math.min(Date.now() + RENDER_BUDGET_MS, startedMs + RENDER_HARD_END_MS);
     const keyPages = pickKeyPages(pages.filter((p) => !p.unreachable));
-    for (const page of keyPages) {
-      progress({ phase: "render", message: "Loading the page in a headless browser…", url: page.url });
-      const render = await renderPageFn(page.url);
-      renders.set(page.url, render);
-      if (render.available) renderAvailable = true;
-      else renderUnavailableReason = render.unavailableReason;
+    let rendered = 0;
+    try {
+      for (const page of keyPages) {
+        checkCancelled();
+        if (Date.now() >= renderEnd) break;
+        progress({
+          phase: "render",
+          message: `Loading page ${rendered + 1} of ${keyPages.length} in a real browser`,
+          done: rendered + 1,
+          total: keyPages.length,
+          url: page.url,
+        });
+        const render = await renderer.render(page.url);
+        rendered++;
+        renders.set(page.url, render);
+        if (render.available) renderAvailable = true;
+        else renderUnavailableReason = render.unavailableReason;
+        // Chromium can't launch at all: no point trying every page.
+        if (!render.available && /install|start|isn't set/i.test(render.unavailableReason ?? "")) break;
+      }
+    } finally {
+      await renderer.close();
+    }
+    if (renderAvailable && rendered < keyPages.length) {
+      warnings.push(`Rendered ${rendered} of ${keyPages.length} key pages in a real browser — render time limit reached.`);
     }
     if (!renderAvailable) {
-      // The raw Playwright error carries server paths and an ASCII box;
-      // the report (and the UI) get a short, plain reason instead.
-      renderUnavailableReason = /Executable doesn't exist|install/i.test(renderUnavailableReason ?? "")
+      // Reasons from lib/render.ts are short and plain; anything else
+      // (a raw error with paths or a stack) is replaced, never shown.
+      const r = renderUnavailableReason ?? "";
+      renderUnavailableReason = /Executable doesn't exist|install/i.test(r)
         ? "Chromium isn't installed on this server"
-        : "the headless browser failed to start";
+        : /^[\w\s=',.()-]{1,80}$/.test(r) && !/[\\/]/.test(r)
+          ? r
+          : "the headless browser failed to start";
       warnings.push(`Tier 2 render unavailable (${renderUnavailableReason}) — report uses Tier 1 facts only.`);
     }
   } else {
@@ -368,6 +413,16 @@ async function runAuditSteps(
     fixes,
     renderAvailable,
     renderUnavailableReason,
+    renders: [...renders.values()].map((r) => ({
+      url: r.url,
+      available: r.available,
+      lcpMs: r.lcpMs,
+      cls: r.cls,
+      tbtMs: r.tbtMs,
+      pageWeightBytes: r.pageWeightBytes,
+      mobileOverflow: r.mobileOverflow,
+      mobileScreenshot: r.mobileScreenshot,
+    })),
     warnings,
     strippedSentences: synthesis.strippedSentences,
   };

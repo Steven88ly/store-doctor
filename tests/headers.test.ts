@@ -31,7 +31,11 @@ describe("security headers", () => {
     const csp = h["content-security-policy"] ?? "";
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).toContain("object-src 'none'");
-    expect(csp).toContain("base-uri 'self'");
+    // NOT base-uri: the store preview is an <iframe srcdoc>, which inherits
+    // this CSP — base-uri 'self' blocked its <base href=store>, so every
+    // store image resolved against the app and broke. The preview sets its
+    // own base-uri (pinned to the store) in lib/snapshot.ts.
+    expect(csp).not.toContain("base-uri");
     expect(csp).toContain("form-action 'self'");
   });
 

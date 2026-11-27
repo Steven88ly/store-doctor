@@ -46,7 +46,7 @@ fix worked.
 flowchart LR
     A[Store URL] --> B[Discover<br/>sitemap + robots.txt]
     B --> C[Tier 1 crawl<br/>static HTML facts]
-    C --> D[Tier 2 render<br/>headless Chromium, optional]
+    C --> D[Tier 2 render<br/>headless Chromium]
     C --> E[10 checkers<br/>deterministic findings + evidence]
     D --> E
     E --> F[Rank by impact]
@@ -63,10 +63,12 @@ flowchart LR
 2. **Crawl (Tier 1)** each page politely and extract facts: title,
    meta, headings, images (with sizes), links (with statuses), JSON-LD,
    scripts and text.
-3. **Render (Tier 2, optional)** key pages in headless Chromium for
-   LCP/CLS/TBT, mobile overflow, tap targets and console errors. If
-   Chromium is unavailable the audit continues on Tier 1 facts and says
-   so.
+3. **Render (Tier 2)** up to 8 key pages (homepage, top products,
+   collections) in headless Chromium: LCP/CLS/TBT, page weight, layout
+   and tap targets at 390px, JavaScript errors, and a phone screenshot
+   attached to mobile findings as evidence. Runs on Vercel via
+   serverless Chromium. If Chromium is unavailable the audit continues
+   on Tier 1 facts and says so.
 4. **Check and rank** with pure functions: same facts in, same findings
    out.
 5. **Synthesize and draft fixes.** This is the only place an LLM is
@@ -76,7 +78,7 @@ flowchart LR
 ## Tech stack
 
 - [Next.js 15](https://nextjs.org) (App Router) + TypeScript, deployed on [Vercel](https://vercel.com)
-- [cheerio](https://cheerio.js.org) for HTML parsing, [Playwright](https://playwright.dev) for the optional Tier 2 render
+- [cheerio](https://cheerio.js.org) for HTML parsing; [Playwright](https://playwright.dev) + [@sparticuz/chromium](https://github.com/Sparticuz/chromium) for the Tier 2 render
 - [zod](https://zod.dev) for request validation
 - OpenAI `gpt-4o-mini` for synthesis (about $0.01 per audit), server-side only
 - [Vitest](https://vitest.dev) for tests
@@ -105,7 +107,7 @@ npx playwright install chromium
 |---|---|---|
 | `OPENAI_API_KEY` | No | Enables AI synthesis and model-written fix drafts. Without it, the app runs in raw-findings mode. Server-side only. |
 | `LLM_MODEL` | No | Defaults to `gpt-4o-mini`. |
-| `PLAYWRIGHT_NO_SANDBOX` | No | Set to `1` only in containers that can't run the Chromium sandbox. |
+| `PLAYWRIGHT_NO_SANDBOX` | On Vercel | Set to `1` to allow Tier 2 on Vercel, which can't run Chromium's sandbox (see [SECURITY.md](SECURITY.md)). Leave unset elsewhere. |
 
 ### Scripts
 
@@ -122,7 +124,9 @@ npx playwright install chromium
 Shopify-style URLs, a sitemap and robots.txt. It's clean except for
 planted issues: a broken link on a product page, a product with no
 meta description and a 2 MB hero image, and 30 product pages with
-images missing alt text. `DEMO_STORE_FIXED=1` builds a variant with
+images missing alt text. Two more need a real browser to find: a
+broken reviews-app script that throws a JavaScript error, and a promo
+banner that overflows a phone screen. `DEMO_STORE_FIXED=1` builds a variant with
 the broken link corrected, which is used to demonstrate re-verify.
 
 The demo store deploys as its own Vercel project (`demo-store/vercel.json`),
@@ -134,9 +138,10 @@ because the audit API only accepts public URLs.
 npm test
 ```
 
-245 tests across checkers, ranking, synthesis guards, fixer guards,
-re-verify, discovery/robots, the URL guard, sanitization and the API
-routes. End-to-end tests run the real audit pipeline against a locally
+266 tests across checkers, ranking, synthesis guards, fixer guards,
+re-verify, discovery/robots, the URL guard, sanitization, the API
+routes, and the Tier 2 render (run against real Chromium when it's
+installed; skipped otherwise). End-to-end tests run the real audit pipeline against a locally
 served demo store and fail if a planted issue is missed or anything
 unplanted appears. Tests never touch a live merchant store.
 
@@ -194,7 +199,7 @@ The full threat model, the security review and accepted risks are in
 ## Roadmap
 
 - Shopify Admin API write-back: apply approved fixes, then re-verify
-- Tier 2 rendering in production (serverless Chromium or a render worker)
+- A separate render worker for Tier 2 (sandboxed, with no access to the app's secrets)
 - Vision-model alt text
 - Scheduled re-audits with a diff of what changed
 - Cross-store data on which fixes actually move conversion

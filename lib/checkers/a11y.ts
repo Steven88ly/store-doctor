@@ -70,8 +70,12 @@ export function a11yChecker(
     const page = pages.find((p) => p.url === url);
     const pageType = page?.pageType ?? "page";
 
+    // Only images the static crawl never saw (injected by the theme or an
+    // app). Ones Tier 1 already reported would be duplicate findings.
+    const base = (src: string) => src.split("?")[0].split("/").pop() ?? src;
+    const seenByTier1 = new Set((page?.images ?? []).map((img) => base(img.src)));
     const renderedMissingAlt = render.renderedImages.filter(
-      (img) => img.alt === null || img.alt.trim() === "",
+      (img) => (img.alt === null || img.alt.trim() === "") && !seenByTier1.has(base(img.src)),
     );
     if (renderedMissingAlt.length > 0) {
       findings.push(

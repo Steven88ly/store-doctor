@@ -59,9 +59,13 @@ become a proxy into private networks), the audited store's goodwill
   finding carries evidence, and the synthesizer can't add explanations
   for findings that don't exist.
 - **Tier 2 browser** (runs the store's JavaScript) → the Chromium
-  sandbox stays on (`PLAYWRIGHT_NO_SANDBOX=1` is an explicit opt-out),
-  every request is routed through the same URL policy, and service
-  workers and WebSockets are blocked.
+  sandbox stays on everywhere it can run. Every request the page makes
+  is routed through the same URL policy; service workers and
+  WebSockets are blocked; Chromium is launched with an allowlisted
+  environment, so API keys and tokens never reach the browser process.
+  Only on Vercel (no user namespaces, so no sandbox) does it run with
+  `--no-sandbox`, and only with the explicit `PLAYWRIGHT_NO_SANDBOX=1`
+  (`launchPlan` in `lib/render.ts`; see accepted risks).
 - **App hardening** → `frame-ancestors 'none'` and `X-Frame-Options`,
   `nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, no
   `X-Powered-By`. Errors are logged by class and code only, with no
@@ -94,11 +98,22 @@ landed with a test written first.
 | 16 | No app security headers | Fixed | `tests/headers.test.ts` |
 | 17 | Rate-limiter state never pruned | Fixed | `tests/urlGuard.test.ts` |
 | 18 | Re-verify reported broken links and Tier 2 findings as "fixed" without checking | Fixed | `tests/reverify.test.ts`, `tests/reverify-store.test.ts` |
+| 19 | Browser process inherited the server environment (API key) | Fixed (allowlisted env) | `tests/renderSecurity.test.ts` |
+| 20 | App CSP `base-uri 'self'` (from #16) was inherited by the srcdoc preview and broke its store images | Fixed (directive removed from the app CSP; the preview pins its own) | `tests/headers.test.ts` |
 
 Secrets scan (working tree, full git history, built client bundle): clean.
 
 ## Accepted risks
 
+- **Chromium runs without its sandbox on Vercel.** Serverless
+  functions can't provide the user namespaces the sandbox needs. The
+  render executes the audited store's JavaScript, so a Chromium exploit
+  would run in the function. Mitigations: an explicit opt-in env var
+  (otherwise Tier 2 stays off), no secrets in the browser's
+  environment, every browser request checked against the URL policy,
+  no service workers or WebSockets, and short-lived function instances.
+  The stronger fix is a separate render worker with no access to the
+  app's secrets at all.
 - **DNS can change between the check and the connection** (a
   time-of-check gap). Closing it needs connect-time IP pinning (an
   undici `Agent` with a guarded `lookup`). Hostname and per-hop redirect

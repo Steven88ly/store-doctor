@@ -54,14 +54,17 @@ export function mobileChecker(
       );
     }
 
-    for (const target of render.smallTapTargets) {
+    // One finding per page (not per link): a theme with small nav links
+    // would otherwise bury the report in near-identical cards.
+    const targets = render.smallTapTargets;
+    if (targets.length > 0) {
       findings.push(
         makeFinding({
           check: "mobile",
           severity: "minor",
-          title: `Tap target too small: ${target.heightPx}px tall`,
-          detail: `A link or button is ${target.heightPx}px tall — under the 48px minimum. On a phone it is easy to miss and easy to tap the wrong thing.`,
-          evidence: [{ url, selector: target.selector, measured: `${target.heightPx}px tall`, tier: 2 }],
+          title: targets.length === 1 ? "1 tap target under 48px" : `${targets.length} tap targets under 48px`,
+          detail: `Links or buttons on the phone layout are shorter than the 48px minimum — easy to miss, and easy to tap the wrong thing.`,
+          evidence: targets.slice(0, 3).map((t) => ({ url, selector: t.selector, measured: `${t.heightPx}px tall`, tier: 2 as const })),
           affectedUrls: [url],
           pageType,
           linkedFromHomepage: false,

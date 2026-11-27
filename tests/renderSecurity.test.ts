@@ -60,3 +60,37 @@ describe("renderRequestAllowed", () => {
     expect(RENDER_CONTEXT_OPTIONS.serviceWorkers).toBe("block");
   });
 });
+
+describe("browserEnv — the browser process never sees our secrets", () => {
+  it("passes only an allowlist of system variables", async () => {
+    const { browserEnv } = await import("../lib/render");
+    const env = browserEnv({
+      PATH: "/usr/bin",
+      HOME: "/tmp",
+      LD_LIBRARY_PATH: "/tmp/al2023/lib",
+      FONTCONFIG_PATH: "/tmp/fonts",
+      OPENAI_API_KEY: "sk-secret",
+      VERCEL_OIDC_TOKEN: "eyJ.secret",
+      AWS_SECRET_ACCESS_KEY: "x",
+      SOMETHING_ELSE: "y",
+    });
+    expect(env).toEqual({ PATH: "/usr/bin", HOME: "/tmp", LD_LIBRARY_PATH: "/tmp/al2023/lib", FONTCONFIG_PATH: "/tmp/fonts" });
+  });
+});
+
+describe("launchPlan — where the sandbox may be off", () => {
+  it("local: sandbox on, Playwright's own Chromium", async () => {
+    const { launchPlan } = await import("../lib/render");
+    expect(launchPlan({})).toEqual({ kind: "local", noSandbox: false });
+  });
+
+  it("Vercel without the explicit opt-in: refuses to launch (sandbox can't run there)", async () => {
+    const { launchPlan } = await import("../lib/render");
+    expect(launchPlan({ VERCEL: "1" })).toEqual({ kind: "unavailable", reason: "PLAYWRIGHT_NO_SANDBOX=1 isn't set on this deployment" });
+  });
+
+  it("Vercel with the opt-in: serverless Chromium, sandbox off", async () => {
+    const { launchPlan } = await import("../lib/render");
+    expect(launchPlan({ VERCEL: "1", PLAYWRIGHT_NO_SANDBOX: "1" })).toEqual({ kind: "serverless", noSandbox: true });
+  });
+});

@@ -3,14 +3,18 @@
  * outdoor-goods shop with Shopify-shaped URLs (/products/…,
  * /collections/…, /pages/…), a sitemap and a robots.txt.
  *
- * Every page is built clean EXCEPT the four planted issues the demo
- * needs Store Doctor to find (SPEC.md acceptance criteria):
+ * Every page is built clean EXCEPT the planted issues the demo needs
+ * Store Doctor to find (SPEC.md acceptance criteria):
  *
  *   1. Broken link on a product page   → /products/wool-beanie links
  *      to /products/merino-scarf, which does not exist (404).
  *   2. Product with no meta description → /products/canvas-tote
  *   3. ~2 MB hero image                 → the canvas tote's hero PNG
  *   4. 30 pages missing alt text        → 30 of the 32 product pages
+ *   5. JS error (Tier 2)                → the tote's reviews widget script
+ *      throws: the "broken app" every Shopify merchant has met
+ *   6. Mobile overflow (Tier 2)         → a fixed-width promo banner on
+ *      /collections/camp is wider than a phone screen
  *
  * Clean pages are validated against the checker thresholds at build
  * time, so a copy edit can't silently add demo noise.
@@ -38,6 +42,9 @@ export const PLANTED = {
   noMetaPage: "/products/canvas-tote",
   heroImage: "/images/canvas-tote-hero.png",
   altMissingCount: 30,
+  // Tier 2 only — a real browser is needed to see these:
+  jsErrorPage: "/products/canvas-tote", // a broken reviews-app script throws
+  overflowPage: "/collections/camp", // a fixed-width promo banner overflows at 390px
 };
 
 // ---------------------------------------------------------------- data
@@ -187,7 +194,7 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;color:#2b2a28;background:#f7f3ec;line-height:1.55}
 a{color:inherit}header,footer{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 20px;background:#fff;border-bottom:1px solid #e5dfd4}
 footer{border-top:1px solid #e5dfd4;border-bottom:0;margin-top:48px;font-size:15px}
-header a,footer a{display:inline-flex;align-items:center;min-height:44px;padding:0 10px;text-decoration:none}
+header a,footer a{display:inline-flex;align-items:center;min-height:48px;padding:0 10px;text-decoration:none}
 .brand{font-family:Georgia,serif;font-size:22px;margin-right:auto}
 main{max-width:960px;margin:0 auto;padding:24px 20px}img{max-width:100%;height:auto;display:block;border-radius:6px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:20px}
@@ -277,7 +284,12 @@ ${productDescriptionHtml(handle, name, specific)}
 <h2>Shipping &amp; returns</h2>
 <p>Free shipping across Canada over $100. <a href="/pages/returns">30-day returns</a>.</p>
 </div>
-</div>`;
+</div>${
+    `/products/${handle}` === PLANTED.jsErrorPage
+      ? // Planted (Tier 2): a reviews app whose loader never shipped — throws in a real browser.
+        `\n<div id="reviews"></div>\n<script>window.LarchReviews.mount("#reviews");</script>`
+      : ""
+  }`;
   return layout({ title: productTitle(name), meta: isTote ? null : productMeta(name, price), body, schema });
 }
 
@@ -293,7 +305,12 @@ function collectionPage([handle, label, blurb]) {
   return layout({
     title: `${label} — Outdoor Goods | ${STORE_NAME}`,
     meta: blurb,
-    body: `<h1>${esc(label)}</h1>\n<p>${esc(blurb)}</p>\n<div class="grid">\n${cards}\n</div>`,
+    body: `<h1>${esc(label)}</h1>\n<p>${esc(blurb)}</p>\n${
+      `/collections/${handle}` === PLANTED.overflowPage
+        ? // Planted (Tier 2): a fixed-width banner — fine on desktop, wider than a phone.
+          `<div class="promo" style="width:560px;padding:16px;background:#1f1e1c;color:#fff;border-radius:8px">Winter sale on camp gear — free shipping this week</div>\n`
+        : ""
+    }<div class="grid">\n${cards}\n</div>`,
   });
 }
 

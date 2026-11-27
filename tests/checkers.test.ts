@@ -22,6 +22,7 @@ import { perfChecker } from "../lib/checkers/perf";
 import { mobileChecker } from "../lib/checkers/mobile";
 import { commerceChecker } from "../lib/checkers/commerce";
 import { a11yChecker } from "../lib/checkers/a11y";
+import { runAllCheckers } from "../lib/checkers/index";
 import type { RenderFacts } from "../lib/render";
 import { pageTypeOf } from "../lib/report";
 import {
@@ -329,5 +330,40 @@ describe("a11y checker", () => {
     ]);
     const f = a11yChecker([facts(BLOG_HTML, "/blogs/news")], renders);
     expect(f.some((x) => x.title.includes("rendered image"))).toBe(true);
+  });
+});
+
+describe("Tier 2 checkers — no duplicates, no noise (Phase 2)", () => {
+  const url = "https://shop.example/products/tee";
+  const pageFacts = parsePageFacts(
+    `<html><head><title>Tee</title></head><body><h1>Tee</h1><img src="/img/tee.jpg"></body></html>`,
+    url,
+  );
+  const base = {
+    url, tier: 2 as const, available: true, lcpMs: 1200, cls: 0, tbtMs: 0, pageWeightBytes: 1000, imageBytes: 0,
+    thirdPartyScriptCount: 0, mobileOverflow: false, smallTapTargets: [], smallText: false, consoleErrors: [],
+    renderedImages: [], renderedText: "",
+  };
+
+  it("rendered-image alt check skips images the static crawl already reported", () => {
+    const renders = new Map([[url, { ...base, renderedImages: [
+      { src: "https://shop.example/img/tee.jpg", alt: null },
+      { src: "https://cdn.app.example/badge.png", alt: null },
+    ] }]]);
+    const f = runAllCheckers([pageFacts], renders).filter((x) => x.check === "accessibility" && x.title.includes("rendered"));
+    expect(f).toHaveLength(1);
+    expect(f[0].title).toBe("1 rendered image missing alt text");
+    expect(f[0].evidence[0].selector).toBe('img[src="badge.png"]');
+  });
+
+  it("groups small tap targets into one finding per page", () => {
+    const renders = new Map([[url, { ...base, smallTapTargets: [
+      { selector: "a.nav", heightPx: 30 }, { selector: "a.foot", heightPx: 32 }, { selector: "button.x", heightPx: 20 }, { selector: "a.y", heightPx: 40 },
+    ] }]]);
+    // (The fixture page also lacks a viewport tag — a separate, real Tier 1 finding.)
+    const f = runAllCheckers([pageFacts], renders).filter((x) => x.check === "mobile" && x.title.includes("tap target"));
+    expect(f).toHaveLength(1);
+    expect(f[0].title).toBe("4 tap targets under 48px");
+    expect(f[0].evidence).toHaveLength(3);
   });
 });

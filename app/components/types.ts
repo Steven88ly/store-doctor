@@ -47,7 +47,21 @@ export interface AuditResponse {
   explanations: Record<string, string>;
   fixes: FixDiff[];
   renderAvailable: boolean;
+  /** Tier 2 measurements per rendered page (absent in older reports). */
+  renders?: RenderSummary[];
   warnings: string[];
+}
+
+export interface RenderSummary {
+  url: string;
+  available: boolean;
+  lcpMs: number | null;
+  cls: number | null;
+  tbtMs: number | null;
+  pageWeightBytes: number | null;
+  mobileOverflow: boolean;
+  /** 390px JPEG data URL. */
+  mobileScreenshot?: string;
 }
 
 /** One finding's presence on one page, as sent to /api/snapshot. */

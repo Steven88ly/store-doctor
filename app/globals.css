@@ -205,3 +205,11 @@ label.small { display: block; margin-bottom: -8px; color: var(--muted); }
   .bar > span { transition: none; }
 }
 .loader-msg { margin: 14px 0 4px; overflow-wrap: anywhere; }
+
+/* ---- Tier 2 phone screenshot ---- */
+.phone-shot { margin: 8px 0; }
+.phone-shot summary { cursor: pointer; color: var(--text); }
+.phone-shot img {
+  display: block; margin-top: 8px; width: 195px; max-width: 100%; height: auto;
+  border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 1px 6px rgba(0,0,0,.08);
+}

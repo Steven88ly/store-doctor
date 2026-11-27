@@ -19,6 +19,8 @@ interface Props {
   approved: boolean;
   selected: boolean;
   verify?: VerifyState;
+  /** Tier 2 evidence: the page at 390px, as a real phone renders it. */
+  mobileShot?: string;
   onSelect: () => void;
   onApprove: () => void;
   onReverify: () => void;
@@ -31,7 +33,7 @@ const OUTCOME_LABEL = {
 } as const;
 
 export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
-  { n, finding: f, explanation, fix, approved, selected, verify, onSelect, onApprove, onReverify },
+  { n, finding: f, explanation, fix, approved, selected, verify, mobileShot, onSelect, onApprove, onReverify },
   ref,
 ) {
   const pages = f.affectedUrls.length;
@@ -74,6 +76,14 @@ export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
           </li>
         ))}
       </ul>
+
+      {mobileShot && (
+        <details className="phone-shot" onClick={(ev) => ev.stopPropagation()}>
+          <summary className="small">Phone view (390px) — what a shopper sees</summary>
+          {/* eslint-disable-next-line @next/next/no-img-element -- data URL evidence, not an asset */}
+          <img src={mobileShot} alt={`Screenshot of ${f.affectedUrls[0] ?? "the page"} at 390px wide`} width={195} />
+        </details>
+      )}
 
       <div className="card-actions" onClick={(ev) => ev.stopPropagation()}>
         <button type="button" className="secondary small" onClick={onSelect}>
