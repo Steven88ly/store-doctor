@@ -1,7 +1,8 @@
 "use client";
 
 import { forwardRef } from "react";
-import type { Finding, FixDiff, VerifyState } from "./types";
+import type { Finding, FixDiff, InvestigationNoteData, VerifyState } from "./types";
+import { InvestigationNote } from "./AgentTrace";
 
 /**
  * One ranked finding. The number chip matches the pin on the store
@@ -15,6 +16,7 @@ interface Props {
   n: number;
   finding: Finding;
   explanation?: string;
+  investigation?: InvestigationNoteData;
   fix?: FixDiff;
   approved: boolean;
   selected: boolean;
@@ -33,7 +35,7 @@ const OUTCOME_LABEL = {
 } as const;
 
 export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
-  { n, finding: f, explanation, fix, approved, selected, verify, mobileShot, onSelect, onApprove, onReverify },
+  { n, finding: f, explanation, investigation, fix, approved, selected, verify, mobileShot, onSelect, onApprove, onReverify },
   ref,
 ) {
   const pages = f.affectedUrls.length;
@@ -65,6 +67,7 @@ export const FindingCard = forwardRef<HTMLElement, Props>(function FindingCard(
       )}
 
       <p>{explanation ?? f.detail}</p>
+      {investigation && <InvestigationNote note={investigation.note} steps={investigation.steps} />}
       <p className="muted small">
         Impact {f.impact} — {f.impactReason}. Affects {pages} page{pages === 1 ? "" : "s"}.
       </p>

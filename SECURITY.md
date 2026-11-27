@@ -51,14 +51,50 @@ become a proxy into private networks), the audited store's goodwill
   same checks plus a no-new-facts guard, and fall back to deterministic
   drafts on failure.
 - **Abuse and politeness** → per-IP rate limits (audit 10/min, preview
-  60/min, re-verify 20/min), one audit per store at a time, JSON-only
+  60/min, re-verify 20/min, chat 10/min), one audit per store at a time, JSON-only
   same-site POSTs (CSRF protection), RFC 9309 robots.txt handling
   (wildcards, Allow, the app's own user-agent group, 5xx treated as
-  disallow-all, `Disallow: /` ends the audit), a 50-page cap, 1 request
-  per second, a 240-request budget and a 250 s deadline per audit, 5 MB
+  disallow-all, `Disallow: /` ends the audit, Crawl-delay honoured), a
+  50-page cap, per-host limits (at most 3 in flight and ~3 req/s to the
+  store, one at a time to other hosts), 429/Retry-After back-off that
+  stops after a second strike, a 240-request hard budget (enforced in
+  the fetcher, so parallel workers can't overshoot) and a 250 s
+  deadline per audit, 5 MB
   caps on pages and sitemaps, and the crawl stops if the client
   disconnects. Hitting a limit skips work with a warning; it never
   creates a finding.
+- **Real stores keeping the crawler out** → bot-protection challenges,
+  401/403, password pages and rate limits mark pages *skipped*, not
+  broken: they never reach the checkers (a challenge page would
+  otherwise yield bogus "missing meta" findings), and an audit with
+  nothing left fails with a plain message. Store Doctor never tries to
+  get past bot protection or CAPTCHAs. Refused or rate-limited link
+  checks are "unchecked", never "broken".
+- **Agents** (investigation step, chat) → the model can now trigger
+  requests, so its tools are read-only (no tool writes to anything),
+  and every argument is validated with zod before it runs. Network
+  tools go through the audit's polite fetcher, URL policy (every
+  redirect hop) and request budget. `page_facts` reads only the audited
+  store. Hard caps: steps, network calls, a deadline and a per-tool
+  timeout (refused calls count as steps too, so a looping model still
+  stops). Tool results carry store text, treated as untrusted data:
+  the prompt says so, the caps bound what an injected instruction could
+  cause, and final text passes the guards. A note may cite only steps
+  about its own finding, and an "it's fixed" claim needs a matching
+  re-verify or a live check of the broken link's own target.
+- **Chat** (`/api/chat`) → the store URL goes through the same checks
+  as an audit (public-only, DNS resolves public, one question per store
+  at a time) and gets a 12-request budget per question. No server
+  state; the report cards arrive from the client, validated and capped
+  (at most 40 cards, 60 pages in the index, a 500-character question, 6
+  turns of history). Answers pass the number and claim guards and the
+  link/markup filter; card references must name real cards; actions
+  are only "select" / "re-verify" buttons. Spend: 400 output tokens
+  per answer, 20 questions per audit in the UI, a per-IP rate limit and
+  the daily token cap.
+- **AI spend** → a per-audit token budget (40k), a per-instance daily
+  cap (`DAILY_TOKEN_CAP`), budget errors never retried; per-call usage
+  is shown in the report.
 - **Hallucinated findings** → checkers measure deterministically, every
   finding carries evidence, and the synthesizer can't add explanations
   for findings that don't exist.
@@ -104,6 +140,13 @@ landed with a test written first.
 | 18 | Re-verify reported broken links and Tier 2 findings as "fixed" without checking | Fixed | `tests/reverify.test.ts`, `tests/reverify-store.test.ts` |
 | 19 | Browser process inherited the server environment (API key) | Fixed (allowlisted env) | `tests/renderSecurity.test.ts` |
 | 20 | App CSP `base-uri 'self'` (from #16) was inherited by the srcdoc preview and broke its store images | Fixed (directive removed from the app CSP; the preview pins its own) | `tests/headers.test.ts` |
+| 21 | Parallel workers could overshoot the request budget | Fixed (budget enforced in the fetcher) | `tests/scheduler.test.ts` |
+| 22 | Bot-wall / challenge pages parsed as store pages (bogus findings) | Fixed (skipped, never checked) | `tests/realStores.test.ts` |
+| 23 | 403/429 link checks and budget-skipped links reported as broken | Fixed (no verdict = unchecked) | `tests/realStores.test.ts` |
+| 24 | Chat: invented numbers, unsupported claims, phantom cards | Fixed (same guards as synthesis) | `tests/chat.test.ts` |
+| 25 | Agent loop: refused tool calls didn't count as steps (a model could loop until the deadline) | Fixed | `tests/agent.test.ts` |
+| 26 | Chat agent checked the page a link sits on, then claimed the broken link was "no longer broken" (found live) | Fixed (link target made explicit; "fixed" claims need matching proof) | `tests/agent.test.ts` |
+| 27 | Investigation notes cited tool steps about other pages (found live) | Fixed (citations must match the finding's page or link) | `tests/agent.test.ts` |
 
 Secrets scan (working tree, full git history, built client bundle): clean.
 
@@ -131,8 +174,9 @@ Secrets scan (working tree, full git history, built client bundle): clean.
 - **Description expansion can't catch lowercase invented claims**
   ("waterproof"). Numbers, proper nouns, number words and links are
   caught, and drafts are never applied without approval.
-- **Rate limits and the per-store lock are per server instance**
-  (in-memory). Production use needs a shared store or platform-level
+- **Rate limits, the per-store lock and the daily token cap are per
+  server instance** (in-memory). The provider dashboard's spend limit is
+  the real global cap. Production use needs a shared store or platform-level
   rate limiting.
 - **Dependencies:** `npm audit` reports `postcss` (high) via `next`
   (moderate). PostCSS runs at build time only, on the app's own CSS.

@@ -3,14 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 
 /**
- * Live audit progress. The crawl is polite (1 request/second), so an
- * audit takes a couple of minutes; this shows exactly what's happening
+ * Live audit progress. The crawl is parallel but polite per host, so an
+ * audit takes about a minute; this shows exactly what's happening
  * instead of a spinner: the steps, a real progress bar while pages and
  * links are checked, the page being read, and the elapsed time.
  */
 
 export interface ProgressEvent {
-  phase: "discover" | "crawl" | "links" | "render" | "analyse";
+  phase: "discover" | "crawl" | "links" | "render" | "investigate" | "analyse";
   message: string;
   done?: number;
   total?: number;
@@ -25,7 +25,7 @@ const STEPS: { phase: ProgressEvent["phase"]; label: string }[] = [
 ];
 
 /** Render (Tier 2) sits between links and analysis; shown only if it runs. */
-const ORDER: ProgressEvent["phase"][] = ["discover", "crawl", "links", "render", "analyse"];
+const ORDER: ProgressEvent["phase"][] = ["discover", "crawl", "links", "render", "investigate", "analyse"];
 
 function pathOf(u?: string): string {
   if (!u) return "";
@@ -55,7 +55,12 @@ export function AuditLoader({ event, startedAt, storeUrl }: { event: ProgressEve
     ref.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, []);
   const current = event?.phase ?? "discover";
-  const steps = current === "render" ? [...STEPS.slice(0, 3), { phase: "render" as const, label: "Render key pages" }, STEPS[3]] : STEPS;
+  const steps =
+    current === "render"
+      ? [...STEPS.slice(0, 3), { phase: "render" as const, label: "Render key pages" }, STEPS[3]]
+      : current === "investigate"
+        ? [...STEPS.slice(0, 3), { phase: "investigate" as const, label: "Investigate (agent)" }, STEPS[3]]
+        : STEPS;
   const at = ORDER.indexOf(current);
   const counted = event?.total !== undefined && event.total > 0 && event.done !== undefined;
   const pct = counted ? Math.round((event!.done! / event!.total!) * 100) : null;
@@ -99,8 +104,8 @@ export function AuditLoader({ event, startedAt, storeUrl }: { event: ProgressEve
         {event?.url && <span className="muted small"> — {pathOf(event.url)}</span>}
       </p>
       <p className="muted small">
-        Polite by design: one request per second, robots.txt respected. Every finding will come with
-        evidence from the page.
+        Parallel but polite: a few requests at a time to the store, one at a time to anyone else,
+        robots.txt and rate limits respected. Every finding will come with evidence from the page.
       </p>
     </section>
   );

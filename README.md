@@ -36,10 +36,27 @@ fix worked.
   checker measured, contains a link or markup, or raises an issue no
   checker found (no "your checkout is broken" on a healthy store). Without an API key the app runs in a
   labelled raw-findings mode.
-- **Polite by design.** robots.txt is respected (RFC 9309), the crawl
-  runs at 1 request/second with a 50-page cap and a per-audit request
-  budget, and it uses an identifying User-Agent. Public storefront
-  pages only: no login, no admin, no customer data.
+- **Investigation agent.** After the checkers rank the findings, an
+  agent digs into the most serious ones with read-only tools. For a
+  broken link, it re-checks the link, searches the crawled pages and
+  recommends the page it probably meant ("point it at Herringbone Wool
+  Scarf, /products/wool-scarf"). Each note shows the tool calls it rests on.
+- **Ask about the report.** A side chat agent answers questions ("is
+  the scarf link still broken?") and can investigate before answering:
+  read the report, check a link, read a store page, re-verify a card.
+  It shows every step, can never change the store, and passes the
+  same guards as the summary.
+- **Speed and AI cost, measured.** Each report shows wall-clock time
+  per phase and every model call with its latency, tokens and an
+  estimated cost.
+- **Any public store, politely.** Parallel workers with per-host
+  limits: up to 3 requests in flight to the store (~3 req/s), one at a
+  time to any other host, robots.txt (RFC 9309) and its Crawl-delay
+  respected, and back-off on HTTP 429. Bot walls, password pages and
+  rate limits end in an honest message, never in findings. A 50-page
+  cap sampled across page types, a per-audit request budget, and an
+  identifying User-Agent. Public storefront pages only: no login, no
+  admin, no customer data.
 
 ## How it works
 
@@ -56,25 +73,62 @@ flowchart LR
     G --> I[Report + store preview]
     H --> I
     I -- merchant fixes store --> J[Re-verify<br/>re-crawl affected pages]
+    I --> K[Side chat<br/>answers from the report, guarded]
+    K -. suggests .-> J
 ```
 
 1. **Discover** pages from the sitemap (including Shopify-style
    sitemap indexes), falling back to homepage links. robots.txt rules
    apply to every request.
-2. **Crawl (Tier 1)** each page politely and extract facts: title,
-   meta, headings, images (with sizes), links (with statuses), JSON-LD,
-   scripts and text.
+2. **Crawl (Tier 1)** pages with parallel workers and extract facts:
+   title, meta, headings, images (with sizes), links (with statuses),
+   JSON-LD, scripts and text. Links to pages already crawled reuse
+   their status instead of being requested again.
 3. **Render (Tier 2)** up to 8 key pages (homepage, top products,
    collections) in headless Chromium: LCP/CLS/TBT, page weight, layout
    and tap targets at 390px, JavaScript errors, and a phone screenshot
    attached to mobile findings as evidence. Runs on Vercel via
    serverless Chromium. If Chromium is unavailable the audit continues
-   on Tier 1 facts and says so.
+   on Tier 1 facts and says so. The render runs at the same time as
+   the link checks.
 4. **Check and rank** with pure functions: same facts in, same findings
    out.
 5. **Synthesize and draft fixes.** This is the only place an LLM is
    used, and its output is guarded (see [Security](#security)).
 6. **Re-verify** on demand against the live store.
+7. **Chat** about the finished report (optional, needs the API key).
+
+### Architecture notes
+
+- **Code measures, agents investigate.** The crawl is bound by how fast
+  it may politely talk to the store, not by reasoning, so it uses plain
+  parallel workers behind a per-host scheduler (`PoliteFetcher` in
+  `lib/crawl.ts`). Agents are used where judgment helps: choosing what
+  to look into next. They run a bounded tool loop (`lib/agent/loop.ts`):
+  the model picks a tool, code validates the arguments and runs it, and
+  the result goes back. The rule is that the model picks tools and the
+  tools produce the facts. All tools are read-only and go through the
+  same fetcher, URL policy and request budget. Limits: 10 steps / 6
+  requests / 20 s per audit, 5 steps / 3 requests / 20 s per chat
+  question. Temperature is 0, so a report investigates the same way twice.
+- **Agent text is checked like everything else.** A number must come
+  from a checker or a tool result. An issue topic must be backed by a
+  finding or a tool step. A note may cite only steps about its own
+  finding's page or link. "It's fixed" needs proof: a re-verify that
+  came back fixed, or a live check of the broken link's own target.
+- **Politeness is per host.** The store gets a few requests in flight
+  with spaced starts; every other host (external links, CDNs) gets one
+  at a time, several hosts in parallel. A 429 pauses for its
+  Retry-After, halves the store's concurrency and retries once; a
+  second one stops the crawl. A hard request budget holds even with
+  parallel workers.
+- **Overlap where it's free.** Link checks (mostly other hosts) and the
+  Tier 2 render (one browser, like one shopper) run at the same time,
+  and links to crawled pages reuse the crawl's status.
+- **Guarded AI.** Summary, explanations, fix drafts and chat answers
+  all pass mechanical checks: numbers must be measured, issue topics
+  must be backed by a finding, no links or markup. Spend is capped per
+  answer, per audit (40k tokens) and per server instance per day.
 
 ## Tech stack
 
@@ -108,6 +162,7 @@ npx playwright install chromium
 |---|---|---|
 | `OPENAI_API_KEY` | No | Enables AI synthesis and model-written fix drafts. Without it, the app runs in raw-findings mode. Server-side only. |
 | `LLM_MODEL` | No | Defaults to `gpt-4o-mini`. |
+| `DAILY_TOKEN_CAP` | No | Per-instance daily cap on model tokens (default 2,000,000). Best-effort; set a spend limit in the OpenAI dashboard too. |
 | `PLAYWRIGHT_NO_SANDBOX` | On Vercel | Set to `1` to allow Tier 2 on Vercel, which can't run Chromium's sandbox (see [SECURITY.md](SECURITY.md)). Leave unset elsewhere. |
 
 ### Scripts
@@ -139,9 +194,11 @@ because the audit API only accepts public URLs.
 npm test
 ```
 
-266 tests across checkers, ranking, synthesis guards, fixer guards,
-re-verify, discovery/robots, the URL guard, sanitization, the API
-routes, and the Tier 2 render (run against real Chromium when it's
+362 tests across the agents (tool loop limits, read-only tools, citation and "it's fixed" guards), checkers, ranking, synthesis guards, fixer guards,
+re-verify, discovery/robots, the per-host scheduler (concurrency,
+Crawl-delay, 429 back-off, budget), bot walls and password pages, the
+chat guards, model telemetry and spend caps, the URL guard,
+sanitization, the API routes, and the Tier 2 render (run against real Chromium when it's
 installed; skipped otherwise). End-to-end tests run the real audit pipeline against a locally
 served demo store and fail if a planted issue is missed or anything
 unplanted appears. Tests never touch a live merchant store.
@@ -151,19 +208,23 @@ unplanted appears. Tests never touch a live merchant store.
 ```
 app/
   page.tsx               landing + workspace
-  components/            Workspace, StorePreview, FindingCard
+  components/            Workspace, StorePreview, FindingCard, GroupCard, ChatPanel, AiUsagePanel
   api/audit/             run an audit
   api/snapshot/          sanitized page preview with evidence tagged
   api/reverify/          re-check findings on the live store
+  api/chat/              answer questions about a report (guarded)
 lib/
   discover.ts            sitemap + robots.txt (RFC 9309)
-  crawl.ts               polite fetcher + Tier 1 page facts
+  crawl.ts               per-host parallel fetcher + Tier 1 page facts
   render.ts              Tier 2 headless render (sandboxed)
   checkers/              ten pure-function checkers
   report.ts              finding model, severity, impact ranking
   synthesize.ts          LLM grouping/explanations + number guard
   fixer.ts               fix diffs + no-new-facts guard
   reverify.ts            re-crawl and confirm / re-open
+  chat.ts                chat answers (agent + fallback) + guards
+  agent/                 tool loop, read-only tools, evidence guard, audit investigation
+  model.ts               model calls, telemetry, spend caps
   orchestrator.ts        the audit loop, budget and deadline
   urlGuard.ts, ipRanges.ts   SSRF guard, rate limits, CSRF check
   snapshot.ts            HTML sanitizer for the preview
@@ -201,6 +262,6 @@ The full threat model, the security review and accepted risks are in
 
 - Shopify Admin API write-back: apply approved fixes, then re-verify
 - A separate render worker for Tier 2 (sandboxed, with no access to the app's secrets)
-- Vision-model alt text
+- Multi-model routing (OpenAI + Claude) with fallback, and vision-model alt text
 - Scheduled re-audits with a diff of what changed
 - Cross-store data on which fixes actually move conversion

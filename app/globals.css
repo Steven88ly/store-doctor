@@ -222,3 +222,35 @@ label.small { display: block; margin-bottom: -8px; color: var(--muted); }
 .group-pages li { padding: 6px 12px; border-top: 1px solid var(--border); }
 .group-pages li:first-child { border-top: 0; }
 button.link-button { background: none; border: 0; padding: 0; color: var(--text); text-decoration: underline; cursor: pointer; border-radius: 0; }
+
+/* Speed & AI usage */
+.usage { margin-top: 10px; }
+.usage summary { cursor: pointer; }
+.usage-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 13px; }
+.usage-table th, .usage-table td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--border, #e6e3df); }
+.usage-table th { font-weight: 600; color: var(--muted); }
+.usage-table tr.total td { font-weight: 600; }
+.usage-table tr.failed td { color: var(--muted); }
+.usage { overflow-x: auto; }
+
+/* Side chat */
+.report .card.chat { cursor: default; }
+.chat summary { cursor: pointer; }
+.chat-log { max-height: 320px; overflow-y: auto; margin: 10px 0; display: flex; flex-direction: column; gap: 8px; }
+.chat-turn { padding: 8px 10px; border-radius: 10px; max-width: 92%; }
+.chat-turn p { margin: 0 0 4px; }
+.chat-turn.user { align-self: flex-end; background: var(--accent-soft, #eef2ff); }
+.chat-turn.assistant { align-self: flex-start; background: var(--surface-2, #f6f5f3); }
+.chat-turn.error { color: var(--critical, #b42318); }
+.chat-actions, .chat-suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.chat-form { display: flex; gap: 8px; }
+.chat-form input { flex: 1; min-width: 0; }
+
+/* Agent traces */
+.investigation { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--accent); background: var(--bg); border-radius: 4px; }
+.investigation p { margin: 0 0 4px; }
+.investigation summary, .chat-steps summary { cursor: pointer; }
+.agent-steps { margin: 6px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
+.agent-steps li { margin: 2px 0; }
+.agent-steps li.refused { color: var(--muted); text-decoration: line-through; }
+.chat-steps { margin-bottom: 4px; }

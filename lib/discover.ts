@@ -8,6 +8,7 @@
 import * as cheerio from "cheerio";
 import { CancelledError, PoliteFetcher } from "./crawl";
 import { readCapped } from "./readCapped";
+import { pageTypeOf } from "./report";
 
 export const MAX_PAGES = 50;
 export const HOMEPAGE_FALLBACK_CAP = 20;
@@ -29,6 +30,8 @@ export interface DiscoveryResult {
 export interface RobotsRules {
   disallowed: string[];
   allowed?: string[];
+  /** Crawl-delay from our group, in ms (non-standard, but we honour it). */
+  crawlDelayMs?: number;
 }
 
 /** Our product token, matched case-insensitively against User-agent lines. */
@@ -41,7 +44,7 @@ export const ROBOTS_MAX_BYTES = 500 * 1024;
  * group naming StoreDoctor beats the * group; empty Disallow is a no-op.
  */
 export function parseRobotsTxt(txt: string): RobotsRules {
-  type Group = { agents: string[]; allow: string[]; disallow: string[] };
+  type Group = { agents: string[]; allow: string[]; disallow: string[]; delay?: number };
   const groups: Group[] = [];
   let current: Group | null = null;
   let lastWasAgent = false;
@@ -63,14 +66,19 @@ export function parseRobotsTxt(txt: string): RobotsRules {
     }
     lastWasAgent = false;
     if (!current || !value) continue;
-    if (k === "disallow") current.disallow.push(value);
+    if (k === "crawl-delay") {
+      const secs = Number(value);
+      if (Number.isFinite(secs) && secs > 0) current.delay = secs * 1000;
+    } else if (k === "disallow") current.disallow.push(value);
     else if (k === "allow") current.allow.push(value);
   }
   const ours = groups.filter((g) => g.agents.some((a) => a !== "*" && OUR_AGENT.includes(a.replace(/\/.*$/, ""))));
   const chosen = ours.length > 0 ? ours : groups.filter((g) => g.agents.includes("*"));
+  const delays = chosen.map((g) => g.delay).filter((d): d is number => d !== undefined);
   return {
     disallowed: chosen.flatMap((g) => g.disallow),
     allowed: chosen.flatMap((g) => g.allow),
+    ...(delays.length > 0 ? { crawlDelayMs: Math.max(...delays) } : {}),
   };
 }
 
@@ -188,8 +196,9 @@ function parseSitemapIndex(xml: string, origin: string): string[] {
 
 /**
  * Page URLs from /sitemap.xml, following one level of sitemap index.
- * Stops fetching children once the page cap is reached, so a big
- * store costs at most a handful of extra requests.
+ * Reads every child (at most MAX_CHILD_SITEMAPS) so a big store with a
+ * products sitemap first still contributes collections and pages —
+ * discoverPages then samples across page types.
  */
 async function sitemapPages(origin: string, fetcher: PoliteFetcher): Promise<string[]> {
   const res = await fetcher.fetch(`${origin}/sitemap.xml`);
@@ -200,7 +209,6 @@ async function sitemapPages(origin: string, fetcher: PoliteFetcher): Promise<str
   if (children.length === 0) return parseSitemapXml(xml, origin);
   const pages: string[] = [];
   for (const child of children) {
-    if (pages.length >= MAX_PAGES) break;
     try {
       const r = await fetcher.fetch(child);
       if (r.ok) {
@@ -212,6 +220,34 @@ async function sitemapPages(origin: string, fetcher: PoliteFetcher): Promise<str
     }
   }
   return [...new Set(pages)];
+}
+
+/**
+ * Pick up to `max` URLs, round-robin across page types (home, product,
+ * collection, page, …), keeping sitemap order within each type. A store
+ * with 5,000 products still gets its collections and content pages
+ * audited instead of the first 50 products. The first URL (the store
+ * URL) always stays first.
+ */
+export function samplePages(urls: string[], max: number): string[] {
+  if (urls.length <= max) return urls;
+  const [first, ...rest] = urls;
+  const byType = new Map<string, string[]>();
+  for (const u of rest) {
+    const t = pageTypeOf(u);
+    const list = byType.get(t) ?? [];
+    list.push(u);
+    byType.set(t, list);
+  }
+  const out = [first];
+  const queues = [...byType.values()];
+  while (out.length < max && queues.some((q) => q.length > 0)) {
+    for (const q of queues) {
+      const next = q.shift();
+      if (next !== undefined && out.length < max) out.push(next);
+    }
+  }
+  return out;
 }
 
 /** Normalize for dedupe: trailing slashes don't make a new page. */
@@ -255,7 +291,7 @@ export async function discoverPages(
       if (pages.length > 0) {
         const all = [normalizeUrl(storeUrl), ...pages];
         return {
-          pages: [...new Set(all)].slice(0, MAX_PAGES),
+          pages: samplePages([...new Set(all)], MAX_PAGES),
           skippedByRobots,
           source: "sitemap",
           warnings,

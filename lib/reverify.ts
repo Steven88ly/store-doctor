@@ -85,7 +85,9 @@ export async function reverifyFindings(
     for (const url of finding.affectedUrls) {
       try {
         const facts = await refetch(url);
-        if (facts.unreachable && finding.check !== "links") {
+        // Skipped (bot wall, rate limit, password, budget) is never
+        // "fixed": an empty page would pass every checker.
+        if (facts.skipped || (facts.unreachable && finding.check !== "links")) {
           unreachable = url;
           break;
         }
@@ -148,7 +150,7 @@ export async function reverifyOnStore(
     if (!p) {
       p = (async () => {
         const facts = await staticFetch(url, fetcher);
-        if (facts.unreachable) return facts;
+        if (facts.unreachable || facts.skipped) return facts;
         await resolveImageSizes(facts, fetcher);
         const internal = facts.links.filter((l) => l.internal).slice(0, REVERIFY_MAX_LINKS_PER_PAGE);
         const checked = new Map((await checkLinkStatuses(internal, fetcher)).map((l) => [l.href, l]));

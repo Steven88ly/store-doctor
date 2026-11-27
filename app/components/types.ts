@@ -52,6 +52,43 @@ export interface AuditResponse {
   /** Tier 2 measurements per rendered page (absent in older reports). */
   renders?: RenderSummary[];
   warnings: string[];
+  /** Wall-clock per phase (links and render overlap). Absent in older reports. */
+  timings?: { phase: string; ms: number }[];
+  /** Every model call the audit made. Absent in older reports. */
+  aiUsage?: ModelUsage[];
+  /** The investigation agent's notes (absent/null when it didn't run). */
+  investigation?: { notes: InvestigationNoteData[]; steps: AgentStep[] } | null;
+  /** Crawled pages with titles, for the chat agent's page search. */
+  pageIndex?: { url: string; title: string | null }[];
+}
+
+export interface ModelUsage {
+  provider: string;
+  model: string;
+  task: string;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  estCostUsd: number;
+  ok: boolean;
+}
+
+export interface AgentStep {
+  n: number;
+  tool: string;
+  ok: boolean;
+  evidence: string;
+}
+
+export interface InvestigationNoteData {
+  findingId: string;
+  note: string;
+  steps: AgentStep[];
+}
+
+export interface ChatAction {
+  type: "select" | "reverify";
+  n: number;
 }
 
 export interface RenderSummary {

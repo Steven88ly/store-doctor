@@ -1,7 +1,8 @@
 "use client";
 
 import { forwardRef } from "react";
-import type { Finding, FixDiff, Severity } from "./types";
+import type { Finding, FixDiff, InvestigationNoteData, Severity } from "./types";
+import { InvestigationNote } from "./AgentTrace";
 
 /**
  * One card for the same issue on many pages ("Image missing alt text ·
@@ -15,6 +16,7 @@ interface Props {
   severity: Severity;
   members: Finding[];
   explanation?: string;
+  investigation?: InvestigationNoteData;
   fix?: FixDiff;
   approved: boolean;
   selected: boolean;
@@ -32,7 +34,7 @@ const pathOf = (u: string) => {
 };
 
 export const GroupCard = forwardRef<HTMLElement, Props>(function GroupCard(
-  { n, title, severity, members, explanation, fix, approved, selected, onSelect, onPick, onApprove },
+  { n, title, severity, members, explanation, investigation, fix, approved, selected, onSelect, onPick, onApprove },
   ref,
 ) {
   const lead = members[0];
@@ -55,6 +57,7 @@ export const GroupCard = forwardRef<HTMLElement, Props>(function GroupCard(
       </div>
 
       <p>{explanation ?? lead.detail}</p>
+      {investigation && <InvestigationNote note={investigation.note} steps={investigation.steps} />}
       <p className="muted small">
         Impact up to {lead.impact} — {lead.impactReason}. The same issue on {pages} pages, grouped into one
         finding.

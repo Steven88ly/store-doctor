@@ -5,7 +5,9 @@ import { FindingCard } from "./FindingCard";
 import { GroupCard } from "./GroupCard";
 import { buildDisplayItems, numberByFinding, type DisplayItem } from "./displayItems";
 import { StorePreview } from "./StorePreview";
-import type { AuditResponse, Finding, PageMark, VerifyState } from "./types";
+import { ChatPanel } from "./ChatPanel";
+import { AiUsagePanel } from "./AiUsagePanel";
+import type { AuditResponse, Finding, ModelUsage, PageMark, VerifyState } from "./types";
 
 /**
  * The audit workspace: store preview on the left, ranked report on
@@ -71,6 +73,7 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
   }, [report.renders]);
   // Cards: ranked findings, same-issue-many-pages grouped (SPEC §2).
   const items = useMemo(() => buildDisplayItems(report.findings, report.groups), [report.findings, report.groups]);
+  const noteFor = useMemo(() => new Map((report.investigation?.notes ?? []).map((x) => [x.findingId, x])), [report.investigation]);
   const numberOf = useMemo(() => numberByFinding(items), [items]);
   const [verify, setVerify] = useState<Record<string, VerifyState>>({});
   // Bumped per page after a re-check, so the preview re-fetches the live page.
@@ -96,6 +99,9 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
     report.findings[0] ? pageOf(report.findings[0], report.url) : pages[0],
   );
   const [approved, setApproved] = useState<Set<string>>(new Set());
+  // Model calls: the audit's own, plus every chat answer since.
+  const [chatUsage, setChatUsage] = useState<ModelUsage[]>([]);
+  const usage = useMemo(() => [...(report.aiUsage ?? []), ...chatUsage], [report.aiUsage, chatUsage]);
   const cards = useRef(new Map<number, HTMLElement>());
 
   const marks = useMemo(
@@ -229,7 +235,7 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
         />
 
         <section className="report" aria-label="Audit report">
-          {(report.summary.length > 0 || report.warnings.length > 0 || timings) && (
+          {(report.summary.length > 0 || report.warnings.length > 0 || timings || usage.length > 0) && (
             <div className="card">
               {report.summary.map((line, i) => (
                 <p key={i}>{line}</p>
@@ -241,7 +247,23 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                 </p>
               )}
               {report.warnings.length > 0 && <p className="muted small">{report.warnings.join(" ")}</p>}
+              <AiUsagePanel timings={report.timings} usage={usage} />
             </div>
+          )}
+          {items.length > 0 && (
+            <ChatPanel
+              storeUrl={report.url}
+              pageIndex={report.pageIndex ?? []}
+              items={items}
+              onSelect={(n) => selectFromReport(n)}
+              onReverify={(n) => {
+                const item = items[n - 1];
+                if (item?.kind !== "single") return;
+                selectFromReport(n);
+                void reverify(item.finding);
+              }}
+              onUsage={(u) => setChatUsage((prev) => [...prev, ...u])}
+            />
           )}
           {report.findings.length === 0 && (
             <div className="card">
@@ -266,6 +288,7 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                   severity={item.severity}
                   members={item.members}
                   explanation={report.explanations[item.lead.id]}
+                  investigation={item.members.map((m) => noteFor.get(m.id)).find(Boolean)}
                   fix={fix}
                   approved={!!fix && approved.has(fix.findingId)}
                   selected={selectedN === n}
@@ -283,6 +306,7 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                 n={n}
                 finding={f}
                 explanation={report.explanations[f.id]}
+                investigation={noteFor.get(f.id)}
                 mobileShot={
                   f.evidence.some((e) => e.tier === 2) ? shotByUrl.get(norm(f.affectedUrls[0] ?? "")) : undefined
                 }

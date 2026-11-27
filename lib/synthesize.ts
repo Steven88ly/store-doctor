@@ -193,6 +193,7 @@ export async function synthesizeFindings(
       })),
     }),
     json: true,
+    task: "synthesize",
   });
 
   let parsed: { summary?: string[]; explanations?: Record<string, string> };

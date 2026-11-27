@@ -12,11 +12,16 @@
 
 import {
   CancelledError,
-  checkLinkStatuses,
+  checkLinkStatus,
+  EXTERNAL_HOSTS_IN_PARALLEL,
+  RateLimitedError,
   resolveImageSizes,
   staticFetch,
   PoliteFetcher,
+  STORE_CONCURRENCY,
+  type LinkFact,
   type PageFacts,
+  type SkipReason,
 } from "./crawl";
 import { discoverPages, isAllowed, MAX_PAGES } from "./discover";
 import { crawlPolicy } from "./urlGuard";
@@ -31,10 +36,15 @@ import {
   type Synthesis,
 } from "./synthesize";
 import { generateFixes, type FixDiff } from "./fixer";
+import { investigateFindings, type Investigation } from "./agent/investigate";
+import type { PageRef } from "./agent/tools";
 import {
-  callModelWithBackoff,
-  createOpenAICall,
+  makeModelCall,
+  makeToolModelCall,
+  withTokenBudget,
   type ModelCall,
+  type ToolModelCall,
+  type ModelUsage,
 } from "./model";
 
 /** What the UI needs from a Tier 2 render — no raw DOM text. */
@@ -69,11 +79,72 @@ export interface AuditReport {
   renders: RenderSummary[];
   warnings: string[];
   strippedSentences: string[];
+  /** Wall-clock per phase; links and render overlap, so they don't sum to the total. */
+  timings: PhaseTiming[];
+  /** The investigation agent's notes and tool steps (null when it didn't run). */
+  investigation: Investigation | null;
+  /** Crawled pages with titles — the chat agent's search_pages index. */
+  pageIndex: PageRef[];
+  /** Every model call this audit made (telemetry: latency, tokens, cost estimate). */
+  aiUsage: ModelUsage[];
+}
+
+export interface PhaseTiming {
+  phase: "discover" | "crawl" | "links" | "render" | "investigate" | "synthesize" | "fixes" | "total";
+  ms: number;
+}
+
+/** What the merchant is told when the store keeps the crawler out entirely. */
+export const SKIP_ERRORS: Record<Exclude<SkipReason, "budget">, string> = {
+  password:
+    "This store is password-protected, so its storefront isn't public yet — Store Doctor only audits public pages.",
+  "bot-wall":
+    "This store's bot protection blocked the crawler, so there's nothing honest to report. Store Doctor never tries to get past bot protection.",
+  "rate-limited": "The store is rate-limiting automated requests right now — try again in a few minutes.",
+};
+
+/** Per-audit cap on model tokens (synthesis + fix drafts). */
+export const AUDIT_TOKEN_BUDGET = 40_000;
+
+/** Same page for link reuse: no fragment, no trailing slash. */
+function normalizeHref(u: string): string {
+  return u.replace(/#.*$/, "").replace(/\/+$/, "");
+}
+
+/**
+ * Internal links first (a broken one is critical), then external links
+ * round-robin by host — so parallel workers spread across hosts instead
+ * of queueing behind one host's one-at-a-time lane.
+ */
+export function internalFirstHostsInterleaved(links: LinkFact[]): LinkFact[] {
+  const internal = links.filter((l) => l.internal);
+  const byHost = new Map<string, LinkFact[]>();
+  for (const l of links) {
+    if (l.internal) continue;
+    let host = "";
+    try {
+      host = new URL(l.href).host;
+    } catch {
+      // keep ""
+    }
+    const list = byHost.get(host) ?? [];
+    list.push(l);
+    byHost.set(host, list);
+  }
+  const external: LinkFact[] = [];
+  const queues = [...byHost.values()];
+  while (queues.some((q) => q.length > 0)) {
+    for (const q of queues) {
+      const next = q.shift();
+      if (next) external.push(next);
+    }
+  }
+  return [...internal, ...external];
 }
 
 /** One progress event: which phase, a message for people, optional counts. */
 export interface AuditProgress {
-  phase: "discover" | "crawl" | "links" | "render" | "analyse";
+  phase: "discover" | "crawl" | "links" | "render" | "investigate" | "analyse";
   message: string;
   done?: number;
   total?: number;
@@ -84,6 +155,8 @@ export interface AuditProgress {
 export interface AuditDeps {
   fetchFn?: typeof fetch;
   renderPageFn?: (url: string) => Promise<RenderFacts>;
+  /** Tool-calling model for the investigation agent (default: from env when callModel is too). */
+  callToolModel?: ToolModelCall | null;
   callModel?: ModelCall | null;
   maxPages?: number;
   skipRender?: boolean;
@@ -119,13 +192,6 @@ export class AuditError extends Error {
   }
 }
 
-function makeModelCall(): ModelCall | null {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) return null;
-  const model = process.env.LLM_MODEL ?? "gpt-4o-mini";
-  const raw = createOpenAICall(key, model);
-  return (opts) => callModelWithBackoff(raw, opts);
-}
 
 /** Key pages for Tier 2: homepage + up to 5 products + 2 collections + cart. */
 export function pickKeyPages(pages: PageFacts[]): PageFacts[] {
@@ -168,7 +234,13 @@ async function runAuditSteps(
   }
 
   const fetchFn = deps.fetchFn ?? fetch;
-  const callModel = deps.callModel ?? makeModelCall();
+  const aiUsage: ModelUsage[] = [];
+  const timings: PhaseTiming[] = [];
+  const baseModel = deps.callModel === undefined ? makeModelCall(aiUsage) : deps.callModel;
+  const callModel = baseModel ? withTokenBudget(baseModel, aiUsage, AUDIT_TOKEN_BUDGET) : null;
+  const baseToolModel =
+    deps.callToolModel !== undefined ? deps.callToolModel : deps.callModel === undefined ? makeToolModelCall(aiUsage) : null;
+  const callToolModel = baseToolModel ? withTokenBudget(baseToolModel, aiUsage, AUDIT_TOKEN_BUDGET) : null;
   const maxPages = deps.maxPages ?? MAX_PAGES;
   const progress = deps.onProgress ?? (() => {});
   const warnings: string[] = [];
@@ -186,6 +258,7 @@ async function runAuditSteps(
     deps.signal,
   );
   const budget = deps.maxRequests ?? MAX_REQUESTS;
+  fetcher.budget = budget;
   const deadline = Date.now() + (deps.deadlineMs ?? AUDIT_DEADLINE_MS);
   const outOfTime = () => Date.now() >= deadline;
   const checkCancelled = () => {
@@ -194,7 +267,14 @@ async function runAuditSteps(
 
   // 1. Discover pages (sitemap first, homepage links as fallback).
   progress({ phase: "discover", message: "Reading the sitemap and robots.txt…" });
-  const discovery = await discoverPages(storeUrl, fetcher);
+  let phaseStart = Date.now();
+  let discovery: Awaited<ReturnType<typeof discoverPages>>;
+  try {
+    discovery = await discoverPages(storeUrl, fetcher);
+  } catch (err) {
+    if (err instanceof RateLimitedError) throw new AuditError(SKIP_ERRORS["rate-limited"]);
+    throw err;
+  }
   if (discovery.blockedByRobots) {
     throw new AuditError(
       "This store's robots.txt asks crawlers not to visit it (or couldn't be read), so Store Doctor won't audit it.",
@@ -206,109 +286,182 @@ async function runAuditSteps(
       `Skipped ${discovery.skippedByRobots.length} page(s) disallowed by robots.txt.`,
     );
   }
+  if (discovery.rules.crawlDelayMs) {
+    fetcher.setCrawlDelay(discovery.rules.crawlDelayMs);
+    warnings.push(
+      `robots.txt asks for ${discovery.rules.crawlDelayMs / 1000}s between requests — honoured, one request at a time.`,
+    );
+  }
   const disallowed = new Set(discovery.skippedByRobots);
   const pageUrls = discovery.pages.slice(0, maxPages);
   progress({ phase: "discover", message: `Found ${pageUrls.length} pages to check.` });
+  timings.push({ phase: "discover", ms: Date.now() - phaseStart });
 
-  // 2. Crawl Tier 1, politely — within the request budget and deadline.
-  // Hitting a limit skips work; it never turns into a finding.
-  const pages: PageFacts[] = [];
-  const homepageLinks = new Set<string>();
+  // 2. Crawl Tier 1 with parallel workers — the fetcher keeps each host
+  // polite — within the request budget and deadline. Hitting a limit
+  // skips work; it never turns into a finding.
+  phaseStart = Date.now();
   const imageSizeCache = new Map<string, number | null>();
   const linkReserve = Math.floor(budget * LINK_CHECK_RESERVE);
   const crawlRoom = () => budget - fetcher.requestCount - linkReserve;
   let crawlStop: string | null = null;
-  for (let i = 0; i < pageUrls.length; i++) {
-    checkCancelled();
-    if (outOfTime()) {
-      crawlStop = "time limit";
-      break;
+  const results: (PageFacts | undefined)[] = new Array(pageUrls.length);
+  let nextPage = 0;
+  let pagesDone = 0;
+  const crawlWorker = async () => {
+    for (;;) {
+      checkCancelled();
+      if (crawlStop || fetcher.rateLimited) return;
+      if (nextPage >= pageUrls.length) return;
+      if (outOfTime()) {
+        crawlStop = "time limit";
+        return;
+      }
+      if (crawlRoom() < 1) {
+        crawlStop = "request budget";
+        return;
+      }
+      const i = nextPage++;
+      const url = pageUrls[i];
+      let facts = await staticFetch(url, fetcher);
+      checkCancelled(); // a cancelled fetch looks "unreachable" — don't record it
+      if (!facts.unreachable && !facts.skipped && crawlRoom() > 0) {
+        facts = await resolveImageSizes(facts, fetcher, imageSizeCache, crawlRoom());
+      }
+      results[i] = facts;
+      pagesDone++;
+      progress({ phase: "crawl", message: `Reading pages: ${pagesDone} of ${pageUrls.length}`, done: pagesDone, total: pageUrls.length, url });
     }
-    if (crawlRoom() < 1) {
-      crawlStop = "request budget";
-      break;
-    }
-    const url = pageUrls[i];
-    progress({ phase: "crawl", message: `Reading page ${i + 1} of ${pageUrls.length}`, done: i + 1, total: pageUrls.length, url });
-    let facts = await staticFetch(url, fetcher);
-    checkCancelled(); // a cancelled fetch looks "unreachable" — don't record it
-    if (!facts.unreachable && crawlRoom() > 0) {
-      facts = await resolveImageSizes(facts, fetcher, imageSizeCache, crawlRoom());
-    }
-    pages.push(facts);
-    if (facts.pageType === "home") {
-      for (const l of facts.links) if (l.internal) homepageLinks.add(l.href);
-    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, fetcher.storeInFlightCap) }, crawlWorker));
+  checkCancelled();
+  const fetched = results.filter((p): p is PageFacts => p !== undefined);
+  if (fetched.some((p) => p.skipped === "budget")) crawlStop ??= "request budget";
+  // Pages the store kept us out of are not audited — and not findings.
+  const skippedPages = fetched.filter((p) => p.skipped && p.skipped !== "budget");
+  const pages = fetched.filter((p) => !p.skipped);
+  if (pages.length === 0 && skippedPages.length > 0) {
+    const reasons = skippedPages.map((p) => p.skipped!);
+    const reason = reasons.includes("password") ? "password" : reasons.includes("bot-wall") ? "bot-wall" : "rate-limited";
+    throw new AuditError(SKIP_ERRORS[reason]);
+  }
+  const countOf = (r: SkipReason) => skippedPages.filter((p) => p.skipped === r).length;
+  if (countOf("bot-wall") > 0) {
+    warnings.push(`${countOf("bot-wall")} page(s) were blocked by the store's bot protection and weren't audited (Store Doctor never tries to get past it).`);
+  }
+  if (countOf("password") > 0) warnings.push(`${countOf("password")} page(s) are behind the store password and weren't audited.`);
+  if (fetcher.rateLimited) {
+    warnings.push(
+      `The store started rate-limiting us (HTTP 429), so Store Doctor backed off and stopped early — ${pageUrls.length - pages.length} page(s) weren't audited.`,
+    );
+  }
+  const homepageLinks = new Set<string>();
+  for (const p of pages) {
+    if (p.pageType === "home") for (const l of p.links) if (l.internal) homepageLinks.add(l.href);
   }
   for (const p of pages) {
     p.linkedFromHomepage = homepageLinks.has(p.url);
   }
   const pagesUnreachable = pages.filter((p) => p.unreachable).map((p) => p.url);
-
-  // 3. Check link statuses once per unique href, attach to pages.
-  // Robots-disallowed URLs are never requested, even for a HEAD —
-  // whether they came from the sitemap or were only linked.
-  const uniqueLinks = new Map<string, { status: number; ok: boolean }>();
-  const allLinks = pages.flatMap((p) => p.links);
-  // Dedupe while filtering: nav and footer links repeat on every page,
-  // and each repeat would cost a second at the polite rate.
-  const queued = new Set<string>();
-  const toCheck = allLinks.filter((l) => {
-    if (queued.has(l.href) || disallowed.has(l.href.replace(/\/+$/, ""))) return false;
-    if (l.internal && !isAllowed(l.href, discovery.rules)) return false;
-    queued.add(l.href);
-    return true;
-  });
   if (crawlStop) {
     warnings.push(
       `Stopped after crawling ${pages.length} of ${pageUrls.length} pages — ${crawlStop} reached. Uncrawled pages aren't reported.`,
     );
   }
+  timings.push({ phase: "crawl", ms: Date.now() - phaseStart });
 
-  // Internal links first (a broken one is critical), then external,
-  // one at a time so the budget and deadline hold mid-way.
-  toCheck.sort((a, b) => Number(b.internal) - Number(a.internal));
-  progress({ phase: "links", message: `Checking ${toCheck.length} links…`, done: 0, total: toCheck.length });
-  const checked: typeof toCheck = [];
-  let linkStop: string | null = null;
-  for (const link of toCheck) {
-    checkCancelled();
-    if (outOfTime()) {
-      linkStop = "time limit";
-      break;
+  // 3 + 4 run at the same time: link checks (mostly other hosts) and the
+  // Tier 2 render (one real browser, like one shopper) don't wait for
+  // each other.
+  const linkState = { done: 0, total: 0, finished: false };
+  const renderState = { done: 0, total: 0, running: false };
+  const reportLinksAndRender = (url?: string) => {
+    if (!linkState.finished) {
+      const browser = renderState.running && renderState.total > 0 ? ` · real browser: page ${renderState.done} of ${renderState.total}` : "";
+      progress({ phase: "links", message: `Checking links: ${linkState.done} of ${linkState.total}${browser}`, done: linkState.done, total: linkState.total, url });
+    } else if (renderState.running) {
+      progress({ phase: "render", message: `Loading page ${renderState.done} of ${renderState.total} in a real browser`, done: renderState.done, total: renderState.total, url });
     }
-    if (fetcher.requestCount >= budget) {
-      linkStop = "request budget";
-      break;
+  };
+
+  // 3. Check link statuses once per unique href, attach to pages.
+  const checkLinks = async () => {
+    const start = Date.now();
+    const uniqueLinks = new Map<string, { status: number; ok: boolean }>();
+    // A link to a page we already crawled takes that page's status —
+    // no second request for the same page.
+    const crawledStatus = new Map<string, number>();
+    for (const p of pages) if (p.httpStatus !== undefined) crawledStatus.set(normalizeHref(p.url), p.httpStatus);
+    // Robots-disallowed URLs are never requested, even for a HEAD —
+    // whether they came from the sitemap or were only linked. Nav and
+    // footer links repeat on every page: one check each.
+    const queued = new Set<string>();
+    const toCheck: LinkFact[] = [];
+    for (const l of pages.flatMap((p) => p.links)) {
+      if (queued.has(l.href) || disallowed.has(l.href.replace(/\/+$/, ""))) continue;
+      if (l.internal && !isAllowed(l.href, discovery.rules)) continue;
+      queued.add(l.href);
+      const known = l.internal ? crawledStatus.get(normalizeHref(l.href)) : undefined;
+      if (known !== undefined) {
+        uniqueLinks.set(l.href, { status: known, ok: known >= 200 && known < 400 });
+        continue;
+      }
+      toCheck.push(l);
     }
-    checked.push(...(await checkLinkStatuses([link], fetcher)));
-    progress({ phase: "links", message: `Checking links: ${checked.length} of ${toCheck.length}`, done: checked.length, total: toCheck.length, url: link.href });
-  }
-  checkCancelled();
-  if (linkStop) {
-    warnings.push(
-      `Checked ${checked.length} of ${toCheck.length} links — ${linkStop} reached. Unchecked links aren't reported as broken.`,
-    );
-  }
-  for (const c of checked) uniqueLinks.set(c.href, { status: c.status ?? 0, ok: c.ok ?? false });
-  for (const page of pages) {
-    for (const link of page.links) {
-      const s = uniqueLinks.get(link.href);
-      if (s) {
-        link.status = s.status;
-        link.ok = s.ok;
+    const ordered = internalFirstHostsInterleaved(toCheck);
+    linkState.total = ordered.length;
+    reportLinksAndRender();
+    let linkStop: string | null = null;
+    let nextLink = 0;
+    const linkWorker = async () => {
+      for (;;) {
+        checkCancelled();
+        if (linkStop || nextLink >= ordered.length) return;
+        if (outOfTime()) {
+          linkStop = "time limit";
+          return;
+        }
+        if (fetcher.requestCount >= budget) {
+          linkStop = "request budget";
+          return;
+        }
+        const link = ordered[nextLink++];
+        const r = await checkLinkStatus(link, fetcher);
+        if (r) uniqueLinks.set(r.href, { status: r.status ?? 0, ok: r.ok ?? false });
+        linkState.done++;
+        reportLinksAndRender(link.href);
+      }
+    };
+    await Promise.all(Array.from({ length: STORE_CONCURRENCY + EXTERNAL_HOSTS_IN_PARALLEL }, linkWorker));
+    linkState.finished = true;
+    const unchecked = ordered.length - ordered.filter((l) => uniqueLinks.has(l.href)).length;
+    if (linkStop || unchecked > 0) {
+      warnings.push(
+        `Checked ${ordered.length - unchecked} of ${ordered.length} links${linkStop ? ` — ${linkStop} reached` : " — the rest refused or rate-limited our checks"}. Unchecked links aren't reported as broken.`,
+      );
+    }
+    for (const page of pages) {
+      for (const link of page.links) {
+        const s = uniqueLinks.get(link.href);
+        if (s) {
+          link.status = s.status;
+          link.ok = s.ok;
+        }
       }
     }
-  }
+    timings.push({ phase: "links", ms: Date.now() - start });
+  };
 
   // 4. Render key pages (Tier 2). A failed render is skipped, never fatal.
   const renders = new Map<string, RenderFacts>();
   let renderAvailable = false;
   let renderUnavailableReason: string | undefined;
-  checkCancelled();
-  if (!deps.skipRender && outOfTime()) {
-    warnings.push("Tier 2 render skipped — time limit reached; report uses Tier 1 facts only.");
-  } else if (!deps.skipRender) {
+  const renderKeyPages = async () => {
+    const start = Date.now();
+    if (outOfTime()) {
+      warnings.push("Tier 2 render skipped — time limit reached; report uses Tier 1 facts only.");
+      return;
+    }
     // One browser for the whole audit (launching is the slow part),
     // unless a test injected its own render function.
     const renderer = deps.renderPageFn
@@ -316,18 +469,15 @@ async function runAuditSteps(
       : await openRenderer(storeUrl);
     const renderEnd = Math.min(Date.now() + RENDER_BUDGET_MS, startedMs + RENDER_HARD_END_MS);
     const keyPages = pickKeyPages(pages.filter((p) => !p.unreachable));
+    renderState.total = keyPages.length;
+    renderState.running = true;
     let rendered = 0;
     try {
       for (const page of keyPages) {
         checkCancelled();
         if (Date.now() >= renderEnd) break;
-        progress({
-          phase: "render",
-          message: `Loading page ${rendered + 1} of ${keyPages.length} in a real browser`,
-          done: rendered + 1,
-          total: keyPages.length,
-          url: page.url,
-        });
+        renderState.done = rendered + 1;
+        reportLinksAndRender(page.url);
         const render = await renderer.render(page.url);
         rendered++;
         renders.set(page.url, render);
@@ -337,6 +487,7 @@ async function runAuditSteps(
         if (!render.available && /install|start|isn't set/i.test(render.unavailableReason ?? "")) break;
       }
     } finally {
+      renderState.running = false;
       await renderer.close();
     }
     if (renderAvailable && rendered < keyPages.length) {
@@ -353,16 +504,56 @@ async function runAuditSteps(
           : "the headless browser failed to start";
       warnings.push(`Tier 2 render unavailable (${renderUnavailableReason}) — report uses Tier 1 facts only.`);
     }
-  } else {
+    timings.push({ phase: "render", ms: Date.now() - start });
+  };
+
+  checkCancelled();
+  if (deps.skipRender) {
     warnings.push("Tier 2 render skipped — report uses Tier 1 facts only.");
+    await checkLinks();
+  } else {
+    await Promise.all([checkLinks(), renderKeyPages()]);
   }
+  checkCancelled();
 
   // 5. Run the deterministic checkers.
   progress({ phase: "analyse", message: "Running 10 checkers and ranking findings…" });
   let findings = rankFindings(runAllCheckers(pages, renders));
 
-  // 6. Follow up: a broken-link cluster (3+ on one page) gets up to
-  // 2 redirect follows to find where the links actually land.
+  const pageIndex: PageRef[] = pages
+    .filter((p) => !p.unreachable)
+    .slice(0, 60)
+    .map((p) => ({ url: p.url, title: p.title ? p.title.slice(0, 200) : null }));
+
+  // 6. Investigate: the agent digs into the top findings with read-only
+  // tools (shared fetcher, budget and token budget). Without a model,
+  // the old deterministic follow-up runs instead.
+  let investigation: Investigation | null = null;
+  if (callToolModel && findings.some((f) => f.severity !== "minor") && !outOfTime()) {
+    progress({ phase: "investigate", message: "Investigating the top findings…" });
+    phaseStart = Date.now();
+    try {
+      investigation = await investigateFindings(
+        findings,
+        {
+          storeOrigin: base.origin,
+          fetcher,
+          pageIndex,
+          crawled: new Map(pages.map((p) => [normalizeHref(p.url), p])),
+        },
+        callToolModel,
+        deps.signal,
+      );
+    } catch (err) {
+      if (err instanceof CancelledError) throw err;
+      warnings.push("The investigation step failed — findings are unaffected.");
+    }
+    timings.push({ phase: "investigate", ms: Date.now() - phaseStart });
+  } else await followUpBrokenClusters();
+
+  async function followUpBrokenClusters() {
+  // A broken-link cluster (3+ on one page) gets up to 2 redirect
+  // follows to find where the links actually land.
   const brokenByPage = new Map<string, string[]>();
   for (const page of pages) {
     const broken = page.links.filter((l) => l.internal && l.ok === false).map((l) => l.href);
@@ -380,8 +571,10 @@ async function runAuditSteps(
       }
     }
   }
+  }
 
   // 7. Synthesize (or raw-findings mode when the model is down).
+  phaseStart = Date.now();
   progress({ phase: "analyse", message: callModel ? "Writing the plain-language summary…" : "Preparing the report…" });
   let synthesis: Synthesis;
   if (callModel) {
@@ -395,9 +588,14 @@ async function runAuditSteps(
     synthesis = rawSynthesis(findings);
   }
 
+  timings.push({ phase: "synthesize", ms: Date.now() - phaseStart });
+
   // 8. Propose fixes for the top fixable findings.
   progress({ phase: "analyse", message: "Drafting fixes…" });
+  phaseStart = Date.now();
   const fixes = await generateFixes(findings, pages, callModel);
+  timings.push({ phase: "fixes", ms: Date.now() - phaseStart });
+  timings.push({ phase: "total", ms: Date.now() - startedMs });
 
   return {
     url: storeUrl,
@@ -425,5 +623,9 @@ async function runAuditSteps(
     })),
     warnings,
     strippedSentences: synthesis.strippedSentences,
+    timings,
+    aiUsage,
+    investigation,
+    pageIndex,
   };
 }

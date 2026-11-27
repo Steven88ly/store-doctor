@@ -150,3 +150,16 @@ describe("demo store — audit finds every planted issue", () => {
     }
   });
 });
+
+describe("demo store — investigation tools", () => {
+  it("search_pages finds the real scarf the broken 'Merino Scarf' link meant (no request)", async () => {
+    const { makeTools } = await import("../lib/agent/tools");
+    const { PoliteFetcher } = await import("../lib/crawl");
+    let sent = 0;
+    const fetcher = new PoliteFetcher(async (u, i) => (sent++, fetch(u, i)), 0);
+    const tools = makeTools({ storeOrigin: new URL(baseUrl).origin, fetcher, cards: [], pageIndex: report.pageIndex });
+    const out = await tools.find((t) => t.name === "search_pages")!.run({ query: "merino scarf" });
+    expect((out.result as { bestMatch: { path: string } }).bestMatch.path).toBe("/products/wool-scarf");
+    expect(sent).toBe(0);
+  });
+});

@@ -172,6 +172,7 @@ export async function generateFixes(
             system: FIXER_SYSTEM_PROMPT,
             user: JSON.stringify({ task: "meta-description", title: page.title, content: page.text.slice(0, 500) }),
             json: true,
+            task: "fix:meta-description",
           });
           const parsed = JSON.parse(raw) as { text?: unknown };
           const sourceText = [page.title, page.text.slice(0, 500)].filter(Boolean).join(" ");
@@ -210,6 +211,7 @@ export async function generateFixes(
             system: FIXER_SYSTEM_PROMPT,
             user: JSON.stringify({ task: "description", productFacts }),
             json: true,
+            task: "fix:description",
           });
           const parsed = JSON.parse(raw) as { text?: string };
           if (parsed.text) {

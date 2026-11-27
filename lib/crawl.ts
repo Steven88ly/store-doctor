@@ -3,15 +3,16 @@
  * parse with cheerio, extract the page facts every checker needs.
  * The model never sees raw HTML — checkers run on these facts.
  *
- * Politeness is enforced here, not hoped for: 1 request per second
- * per audit, 10s timeout, one retry, an identifying User-Agent.
+ * Politeness is enforced here, not hoped for: per-host limits (~3 req/s
+ * to the store, 1 req/s to any other host), robots Crawl-delay, 429
+ * back-off, 10s timeout, one retry, an identifying User-Agent.
  * A crawl that hammers a merchant's store is a bug, not a feature.
  */
 
 import * as cheerio from "cheerio";
 import type { PageType } from "./report";
 import { readCapped } from "./readCapped";
-import { BlockedUrlError, crawlPolicy, safeFetch, type UrlPolicy } from "./urlGuard";
+import { BlockedUrlError, crawlPolicy, safeFetchWithUrl, type UrlPolicy } from "./urlGuard";
 import { pageTypeOf } from "./report";
 
 export const USER_AGENT = "StoreDoctor/0.1 (store audit; +https://example.com/store-doctor)";
@@ -73,16 +74,33 @@ export interface PageFacts {
   linkedFromHomepage: boolean;
   unreachable?: boolean;
   fetchError?: string;
+  /** HTTP status of the page fetch (0 = request failed), for reusing as a link status. */
+  httpStatus?: number;
+  /**
+   * Not audited — the store kept us out (bot wall, password, rate limit) or
+   * the budget ran out. Never a finding: a skipped page is not a broken page.
+   */
+  skipped?: SkipReason;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export type SkipReason = "bot-wall" | "password" | "rate-limited" | "budget";
 
-/**
- * Polite fetcher: enforces a minimum interval between requests,
- * a timeout, one retry after 2s, and never retries 401/403.
- * The fetch implementation is injectable so tests can run against a
- * local fixture server without touching the network.
- */
+/** A sleep that ends early (and throws) when the audit is cancelled. */
+function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new CancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Thrown instead of making a request once the audit was cancelled. */
 export class CancelledError extends Error {
   constructor() {
@@ -91,12 +109,115 @@ export class CancelledError extends Error {
   }
 }
 
+/** The store answered 429 (or 503 + Retry-After) twice: we stop asking. */
+export class RateLimitedError extends Error {
+  constructor() {
+    super("The store is rate-limiting us.");
+    this.name = "RateLimitedError";
+  }
+}
+
+/** The audit's request budget is spent: the request is never sent. */
+export class BudgetExhaustedError extends Error {
+  constructor() {
+    super("Request budget reached.");
+    this.name = "BudgetExhaustedError";
+  }
+}
+
+/** Requests in flight to the audited store at once. */
+export const STORE_CONCURRENCY = 3;
+/** Other hosts (external links, CDNs) checked at the same time, one request each. */
+export const EXTERNAL_HOSTS_IN_PARALLEL = 4;
+/** Longest Retry-After / Crawl-delay we'll honour before giving up on waiting. */
+export const MAX_WAIT_MS = 30_000;
+const DEFAULT_RATE_LIMIT_PAUSE_MS = 5_000;
+
+/** Per-host politeness: how many in flight, and spacing between starts. */
+interface Lane {
+  max: number;
+  inFlight: number;
+  intervalMs: number;
+  nextStartAt: number;
+  /** When the last request actually started (timers can fire late). */
+  lastStartAt: number;
+  waiters: (() => void)[];
+}
+
+function newLane(max: number, intervalMs: number): Lane {
+  return { max, inFlight: 0, intervalMs, nextStartAt: 0, lastStartAt: -Infinity, waiters: [] };
+}
+
+async function acquire(lane: Lane, signal?: AbortSignal): Promise<void> {
+  while (lane.inFlight >= lane.max) {
+    await new Promise<void>((r) => lane.waiters.push(r));
+    if (signal?.aborted) throw new CancelledError();
+  }
+  lane.inFlight++;
+  // Reserve a start time before sleeping, so concurrent callers stagger.
+  const start = Math.max(Date.now(), lane.nextStartAt);
+  lane.nextStartAt = start + lane.intervalMs;
+  try {
+    await waitFor(start - Date.now(), signal);
+    // A late timer must not bunch requests up: the gap between actual
+    // starts is a floor, not just an average.
+    for (let gap = Date.now() - lane.lastStartAt; gap < lane.intervalMs; gap = Date.now() - lane.lastStartAt) {
+      await waitFor(lane.intervalMs - gap, signal);
+    }
+    lane.lastStartAt = Date.now();
+  } catch (err) {
+    release(lane);
+    throw err;
+  }
+}
+
+function release(lane: Lane): void {
+  lane.inFlight--;
+  lane.waiters.shift()?.();
+}
+
+/** Retry-After as milliseconds (seconds or an HTTP date), capped. */
+export function retryAfterMs(header: string | null, now = Date.now()): number {
+  if (!header) return DEFAULT_RATE_LIMIT_PAUSE_MS;
+  const secs = Number(header.trim());
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(header) - now;
+  if (!Number.isFinite(ms) || ms < 0) return DEFAULT_RATE_LIMIT_PAUSE_MS;
+  return Math.min(ms, MAX_WAIT_MS);
+}
+
+const isRateLimit = (res: Response) =>
+  res.status === 429 || (res.status === 503 && res.headers.has("retry-after"));
+
+/**
+ * Polite, parallel fetcher. Politeness is per host, not per audit:
+ *
+ * - the audited store: up to STORE_CONCURRENCY requests in flight, starts
+ *   spaced minIntervalMs / STORE_CONCURRENCY apart (~3 req/s at the
+ *   default) — or the robots.txt Crawl-delay, if that is slower;
+ * - every other host: one request at a time, minIntervalMs apart, with at
+ *   most EXTERNAL_HOSTS_IN_PARALLEL other hosts at once.
+ *
+ * A 429 (or 503 with Retry-After) from the store pauses it for the
+ * Retry-After (capped), halves its concurrency and retries once; a second
+ * one stops all further requests to the store (RateLimitedError). Network
+ * errors get one retry after 2s; refused URLs, cancellation and the
+ * request budget never retry. The fetch implementation is injectable so
+ * tests run against local fixture servers.
+ */
 export class PoliteFetcher {
-  private lastAt = 0;
   private count = 0;
   private fetchFn: typeof fetch;
+  private lanes = new Map<string, Lane>();
+  private externalSlots = newLane(EXTERNAL_HOSTS_IN_PARALLEL, 0);
+  private storeHost?: string;
+  private strikes = 0;
+  private stopped = false;
+  /** Hard cap on requests sent (every hop and retry). */
+  budget = Infinity;
 
   /**
+   * @param minIntervalMs spacing between starts to one external host; the
+   *   store's spacing is this divided by STORE_CONCURRENCY.
    * @param policy which URLs may be requested, checked on every redirect
    *   hop. Defaults to crawlPolicy(origin of the first URL fetched): the
    *   audited store, vetted at the route, plus public URLs only.
@@ -109,10 +230,12 @@ export class PoliteFetcher {
     private timeoutMs: number = FETCH_TIMEOUT_MS,
     private policy?: UrlPolicy,
     private signal?: AbortSignal,
+    private storeConcurrency: number = STORE_CONCURRENCY,
   ) {
     // Count every request that actually goes out — redirect hops and
-    // retries included — for the audit's request budget.
+    // retries included — and refuse any past the budget.
     this.fetchFn = (input, init) => {
+      if (this.count >= this.budget) throw new BudgetExhaustedError();
       this.count++;
       return fetchFn(input, init);
     };
@@ -123,34 +246,102 @@ export class PoliteFetcher {
     return this.count;
   }
 
+  /** The store rate-limited us twice; no more requests go to it. */
+  get rateLimited(): boolean {
+    return this.stopped;
+  }
+
+  /** robots.txt Crawl-delay: one request at a time, this far apart (capped). */
+  setCrawlDelay(ms: number): void {
+    if (!(ms > 0) || !this.storeHost) return;
+    const lane = this.laneFor(this.storeHost);
+    lane.max = 1;
+    lane.intervalMs = Math.max(lane.intervalMs, Math.min(ms, MAX_WAIT_MS));
+  }
+
+  /** Current in-flight cap for the store (halved by rate limits). */
+  get storeInFlightCap(): number {
+    return this.storeHost ? this.laneFor(this.storeHost).max : this.storeConcurrency;
+  }
+
+  private laneFor(host: string): Lane {
+    let lane = this.lanes.get(host);
+    if (!lane) {
+      lane =
+        host === this.storeHost
+          ? newLane(this.storeConcurrency, Math.round(this.minIntervalMs / this.storeConcurrency))
+          : newLane(1, this.minIntervalMs);
+      this.lanes.set(host, lane);
+    }
+    return lane;
+  }
+
   async fetch(url: string, init?: RequestInit): Promise<Response> {
+    return (await this.fetchWithUrl(url, init)).res;
+  }
+
+  /** Like fetch, plus the URL the response finally came from (after redirects). */
+  async fetchWithUrl(url: string, init?: RequestInit): Promise<{ res: Response; finalUrl: string }> {
     if (this.signal?.aborted) throw new CancelledError();
-    const now = Date.now();
-    const wait = this.minIntervalMs - (now - this.lastAt);
-    if (wait > 0) await sleep(wait);
-    this.policy ??= crawlPolicy(new URL(url).origin);
+    let host: string;
     try {
-      const res = await this.fetchWithTimeout(url, init);
-      this.lastAt = Date.now();
-      return res;
-    } catch (err) {
-      // A refused URL is a decision, not a glitch: never retry it.
-      // Nor a cancelled audit.
-      if (err instanceof BlockedUrlError || this.signal?.aborted) {
-        this.lastAt = Date.now();
-        throw this.signal?.aborted ? new CancelledError() : err;
+      host = new URL(url).host;
+    } catch {
+      throw new BlockedUrlError("Not a valid URL.");
+    }
+    this.policy ??= crawlPolicy(new URL(url).origin);
+    this.storeHost ??= host;
+    const isStore = host === this.storeHost;
+
+    for (let attempt = 0; ; attempt++) {
+      if (isStore && this.stopped) throw new RateLimitedError();
+      const result = await this.inLane(host, isStore, () => this.sendWithRetry(url, init));
+      if (!isStore || !isRateLimit(result.res)) return result;
+
+      // The store asked us to slow down: pause, halve, retry once.
+      await result.res.body?.cancel().catch(() => {});
+      this.strikes++;
+      const lane = this.laneFor(host);
+      lane.max = Math.max(1, Math.floor(lane.max / 2));
+      lane.nextStartAt = Math.max(lane.nextStartAt, Date.now() + retryAfterMs(result.res.headers.get("retry-after")));
+      if (this.strikes >= 2 || attempt >= 1) {
+        this.stopped = this.strikes >= 2 || this.stopped;
+        throw new RateLimitedError();
       }
-      // One retry after 2s (AGENT.md §9). Auth failures never retry.
-      if (err instanceof Response && (err.status === 401 || err.status === 403)) throw err;
-      await sleep(2000);
-      const res = await this.fetchWithTimeout(url, init);
-      this.lastAt = Date.now();
-      return res;
     }
   }
 
-  private async fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
-    return safeFetch(
+  private async inLane<T>(host: string, isStore: boolean, run: () => Promise<T>): Promise<T> {
+    const lane = this.laneFor(host);
+    await acquire(lane, this.signal);
+    try {
+      if (!isStore) await acquire(this.externalSlots, this.signal);
+      try {
+        return await run();
+      } finally {
+        if (!isStore) release(this.externalSlots);
+      }
+    } finally {
+      release(lane);
+    }
+  }
+
+  private async sendWithRetry(url: string, init?: RequestInit): Promise<{ res: Response; finalUrl: string }> {
+    try {
+      return await this.send(url, init);
+    } catch (err) {
+      // A refused URL is a decision, not a glitch: never retry it.
+      // Nor a cancelled audit, nor a spent budget.
+      if (this.signal?.aborted) throw new CancelledError();
+      if (err instanceof BlockedUrlError || err instanceof BudgetExhaustedError) throw err;
+      // One retry after 2s (AGENT.md §9).
+      await waitFor(2000, this.signal);
+      return this.send(url, init);
+    }
+  }
+
+  private send(url: string, init?: RequestInit): Promise<{ res: Response; finalUrl: string }> {
+    return safeFetchWithUrl(
       url,
       {
         ...init,
@@ -346,36 +537,105 @@ export function parsePageFacts(html: string, url: string): PageFacts {
   };
 }
 
+/** Markers of a bot-protection interstitial (Cloudflare, PerimeterX, DataDome, captchas). */
+const CHALLENGE_MARKERS =
+  /just a moment\.\.\.|attention required|checking your browser|cf-chl|challenge-platform|px-captcha|perimeterx|datadome|g-recaptcha|h-captcha|hcaptcha|verify you are (a )?human|are you a robot/i;
+
+/**
+ * Is this response a bot wall rather than the store's page? A challenge
+ * page parsed as a product page would produce bogus findings ("missing
+ * meta description", "no h1"), so it must never reach the checkers.
+ */
+export function isBotWall(res: Response, finalUrl: string, htmlHead: string): boolean {
+  if (/challenge/i.test(res.headers.get("cf-mitigated") ?? "")) return true;
+  let path = "";
+  try {
+    path = new URL(finalUrl).pathname;
+  } catch {
+    // keep ""
+  }
+  if (/^\/(challenge|checkpoint)\b/.test(path)) return true;
+  return CHALLENGE_MARKERS.test(htmlHead);
+}
+
+/** Shopify sends visitors of a password-protected store to /password. */
+function isPasswordPage(finalUrl: string): boolean {
+  try {
+    return new URL(finalUrl).pathname.replace(/\/+$/, "") === "/password";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetch one page and parse it. On failure (after the fetcher's one
  * retry) returns an unreachable PageFacts so the audit continues
  * and records the failure as a finding instead of dying (AGENT.md §9).
+ * When the store keeps us out (bot wall, 401/403, password page, rate
+ * limit) or the budget ran out, the page is *skipped*, not unreachable:
+ * shoppers aren't kept out, so it isn't a finding.
  */
 export async function staticFetch(
   url: string,
   fetcher: PoliteFetcher,
 ): Promise<PageFacts> {
   let res: Response;
+  let finalUrl: string;
   try {
-    res = await fetcher.fetch(url);
+    ({ res, finalUrl } = await fetcher.fetchWithUrl(url));
   } catch (err) {
-    return unreachableFacts(url, err instanceof Error ? err.message : "fetch failed");
+    if (err instanceof RateLimitedError) return skippedFacts(url, "rate-limited");
+    if (err instanceof BudgetExhaustedError) return skippedFacts(url, "budget");
+    if (err instanceof CancelledError) throw err;
+    return { ...unreachableFacts(url, err instanceof Error ? err.message : "fetch failed"), httpStatus: 0 };
+  }
+  if (isPasswordPage(finalUrl)) {
+    await res.body?.cancel().catch(() => {});
+    return skippedFacts(url, "password");
   }
   if (!res.ok) {
+    // A small read is enough to recognise a challenge page.
+    const head = res.status === 401 || res.status === 403 || res.status === 503 ? await readHead(res) : "";
     await res.body?.cancel().catch(() => {});
-    return unreachableFacts(url, `HTTP ${res.status}`);
+    if (res.status === 401 || res.status === 403 || isBotWall(res, finalUrl, head)) return skippedFacts(url, "bot-wall");
+    return { ...unreachableFacts(url, `HTTP ${res.status}`), httpStatus: res.status };
   }
   const type = res.headers.get("content-type");
   if (type && !/text\/html|application\/xhtml/i.test(type)) {
     await res.body?.cancel().catch(() => {});
-    return unreachableFacts(url, `not an HTML page (${type.split(";")[0]})`);
+    return { ...unreachableFacts(url, `not an HTML page (${type.split(";")[0]})`), httpStatus: res.status };
   }
   const html = await readCapped(res, MAX_PAGE_BYTES);
   if (html === null) {
-    return unreachableFacts(url, `page too large (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`);
+    return { ...unreachableFacts(url, `page too large (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`), httpStatus: res.status };
   }
-  const facts = parsePageFacts(html, url);
-  return facts;
+  if (isBotWall(res, finalUrl, html.slice(0, 20_000))) return skippedFacts(url, "bot-wall");
+  return { ...parsePageFacts(html, url), httpStatus: res.status };
+}
+
+/** First ~16 KB of a body, for recognising challenge pages. */
+async function readHead(res: Response): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < 16_384) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+  } catch {
+    // whatever arrived is enough
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+}
+
+export function skippedFacts(url: string, reason: SkipReason): PageFacts {
+  return { ...unreachableFacts(url, reason), unreachable: false, fetchError: undefined, skipped: reason };
 }
 
 export function unreachableFacts(url: string, reason: string): PageFacts {
@@ -437,17 +697,45 @@ export async function resolveImageSizes(
       const len = res.headers.get("content-length");
       if (len) img.sizeBytes = parseInt(len, 10) || null;
       cache.set(img.src, img.sizeBytes);
-    } catch {
+    } catch (err) {
+      if (err instanceof CancelledError) throw err;
       // Size unknown — checker skips the size rule for this image.
     }
   }
   return facts;
 }
 
+/** Statuses that mean "we were kept out", not "the link is broken". */
+const NOT_A_VERDICT = new Set([401, 403, 429]);
+
 /**
- * Check link statuses with HEAD requests (5s timeout each, batched).
- * A 4xx/5xx or a timeout is broken. External links are checked the
- * same way but reported as warnings, not errors, by the checker.
+ * Check one link's status with HEAD (GET when the server doesn't do
+ * HEAD). Returns null when there's no honest verdict: rate-limited,
+ * refused by bot protection, or the budget ran out — an unchecked link
+ * is never reported as broken. A 4xx/5xx or a network failure is broken.
+ */
+export async function checkLinkStatus(link: LinkFact, fetcher: PoliteFetcher): Promise<LinkFact | null> {
+  try {
+    let res = await fetcher.fetch(link.href, { method: "HEAD" });
+    if (res.status === 405 || res.status === 501) {
+      await res.body?.cancel().catch(() => {});
+      res = await fetcher.fetch(link.href);
+    }
+    await res.body?.cancel().catch(() => {});
+    if (NOT_A_VERDICT.has(res.status) || (res.status === 503 && res.headers.has("retry-after"))) return null;
+    return { ...link, status: res.status, ok: res.ok };
+  } catch (err) {
+    if (err instanceof CancelledError) throw err;
+    if (err instanceof RateLimitedError || err instanceof BudgetExhaustedError) return null;
+    return { ...link, status: 0, ok: false };
+  }
+}
+
+/**
+ * Check link statuses (HEAD, 10s timeout each). A 4xx/5xx or a
+ * timeout is broken. External links are checked the same way but
+ * reported as warnings, not errors, by the checker. Links with no
+ * honest verdict are left out of the result.
  */
 export async function checkLinkStatuses(
   links: LinkFact[],
@@ -455,12 +743,8 @@ export async function checkLinkStatuses(
 ): Promise<LinkFact[]> {
   const out: LinkFact[] = [];
   for (const link of links) {
-    try {
-      const res = await fetcher.fetch(link.href, { method: "HEAD" });
-      out.push({ ...link, status: res.status, ok: res.ok });
-    } catch {
-      out.push({ ...link, status: 0, ok: false });
-    }
+    const r = await checkLinkStatus(link, fetcher);
+    if (r) out.push(r);
   }
   return out;
 }
