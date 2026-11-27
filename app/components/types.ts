@@ -43,6 +43,8 @@ export interface AuditResponse {
   pages: string[];
   pagesUnreachable: string[];
   findings: Finding[];
+  /** Same issue on several pages (deterministic grouping by the synthesizer). */
+  groups?: { key: string; findingIds: string[] }[];
   summary: string[];
   explanations: Record<string, string>;
   fixes: FixDiff[];

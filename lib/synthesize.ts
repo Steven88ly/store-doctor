@@ -50,7 +50,14 @@ export interface FindingGroup {
 export function groupFindings(findings: Finding[]): FindingGroup[] {
   const groups = new Map<string, FindingGroup>();
   for (const f of findings) {
-    const key = `${f.check}:${f.title.toLowerCase().replace(/\d+/g, "#").replace(/[^a-z#: ]/g, "").trim()}`;
+    // Counts and plurals don't make a different issue:
+    // "1 image missing alt text" and "2 images missing alt text" group.
+    const key = `${f.check}:${f.title
+      .toLowerCase()
+      .replace(/\d+/g, "#")
+      .replace(/[^a-z#: ]/g, "")
+      .replace(/s\b/g, "")
+      .trim()}`;
     const g = groups.get(key);
     if (g) {
       g.count += 1;

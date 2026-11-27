@@ -213,3 +213,12 @@ label.small { display: block; margin-bottom: -8px; color: var(--muted); }
   display: block; margin-top: 8px; width: 195px; max-width: 100%; height: auto;
   border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 1px 6px rgba(0,0,0,.08);
 }
+
+/* ---- grouped findings ---- */
+.group-count { font-weight: 400; color: var(--muted); }
+.group-pages { margin: 4px 0 8px; }
+.group-pages summary { cursor: pointer; }
+.group-pages ul { list-style: none; padding: 0; margin: 8px 0 0; max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+.group-pages li { padding: 6px 12px; border-top: 1px solid var(--border); }
+.group-pages li:first-child { border-top: 0; }
+button.link-button { background: none; border: 0; padding: 0; color: var(--text); text-decoration: underline; cursor: pointer; border-radius: 0; }

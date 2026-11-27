@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FindingCard } from "./FindingCard";
+import { GroupCard } from "./GroupCard";
+import { buildDisplayItems, numberByFinding, type DisplayItem } from "./displayItems";
 import { StorePreview } from "./StorePreview";
 import type { AuditResponse, Finding, PageMark, VerifyState } from "./types";
 
 /**
  * The audit workspace: store preview on the left, ranked report on
- * the right. A finding's number is its rank; it's the same on the
- * card and on the pin. Selecting either side selects the other.
+ * the right. Cards are ranked findings, with the same issue on many
+ * pages grouped into one card. A card's number is the same on its pins
+ * (on every affected page). Selecting either side selects the other.
  */
 
 const norm = (u: string) => u.replace(/\/+$/, "");
@@ -17,11 +20,17 @@ const norm = (u: string) => u.replace(/\/+$/, "");
  * Marks for one page: one per evidence item there, else page-level.
  * Findings verified fixed get no pin — the live page no longer has them.
  */
-function marksFor(page: string, findings: Finding[], hidden: Set<string> = new Set()): PageMark[] {
+function marksFor(
+  page: string,
+  findings: Finding[],
+  numberOf: Map<string, number>,
+  hidden: Set<string> = new Set(),
+): PageMark[] {
   const out: PageMark[] = [];
-  findings.forEach((f, i) => {
+  findings.forEach((f) => {
     if (hidden.has(f.id)) return;
-    const n = i + 1;
+    const n = numberOf.get(f.id);
+    if (n === undefined) return;
     const here = f.evidence.filter((e) => norm(e.url) === page);
     if (here.length > 0) {
       for (const e of here) out.push({ n, selector: e.selector, severity: f.severity, title: f.title });
@@ -31,6 +40,8 @@ function marksFor(page: string, findings: Finding[], hidden: Set<string> = new S
   });
   return out;
 }
+
+const membersOf = (item: DisplayItem) => (item.kind === "group" ? item.members : [item.finding]);
 
 /** The page to show for a finding: its first evidence URL. */
 const pageOf = (f: Finding, fallback: string) => norm(f.evidence[0]?.url ?? f.affectedUrls[0] ?? fallback);
@@ -58,6 +69,9 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
       clsMax: Math.max(...ok.map((r) => r.cls ?? 0)).toFixed(2),
     };
   }, [report.renders]);
+  // Cards: ranked findings, same-issue-many-pages grouped (SPEC §2).
+  const items = useMemo(() => buildDisplayItems(report.findings, report.groups), [report.findings, report.groups]);
+  const numberOf = useMemo(() => numberByFinding(items), [items]);
   const [verify, setVerify] = useState<Record<string, VerifyState>>({});
   // Bumped per page after a re-check, so the preview re-fetches the live page.
   const [versions, setVersions] = useState<Record<string, number>>({});
@@ -73,11 +87,11 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
 
   const pageCounts = useMemo(() => {
     const m = new Map<string, number>();
-    for (const p of pages) m.set(p, new Set(marksFor(p, report.findings, verifiedFixed).map((x) => x.n)).size);
+    for (const p of pages) m.set(p, new Set(marksFor(p, report.findings, numberOf, verifiedFixed).map((x) => x.n)).size);
     return m;
-  }, [pages, report.findings, verifiedFixed]);
+  }, [pages, report.findings, numberOf, verifiedFixed]);
 
-  const [selectedN, setSelectedN] = useState<number | null>(report.findings.length ? 1 : null);
+  const [selectedN, setSelectedN] = useState<number | null>(items.length ? 1 : null);
   const [currentUrl, setCurrentUrl] = useState(() =>
     report.findings[0] ? pageOf(report.findings[0], report.url) : pages[0],
   );
@@ -85,8 +99,8 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
   const cards = useRef(new Map<number, HTMLElement>());
 
   const marks = useMemo(
-    () => marksFor(currentUrl, report.findings, verifiedFixed),
-    [currentUrl, report.findings, verifiedFixed],
+    () => marksFor(currentUrl, report.findings, numberOf, verifiedFixed),
+    [currentUrl, report.findings, numberOf, verifiedFixed],
   );
 
   /** Re-crawl the finding's pages on the live store and record the outcome. */
@@ -136,13 +150,23 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
 
   // Select from the report: jump the preview to the finding's page
   // unless the current page already shows it.
+  // For a group: stay if the current page has one of its pages, else
+  // go to its best-ranked page. `member` picks a specific page.
   const selectFromReport = useCallback(
-    (n: number) => {
+    (n: number, member?: Finding) => {
       setSelectedN(n);
-      const f = report.findings[n - 1];
-      if (f && !marksFor(currentUrl, [f]).length) setCurrentUrl(pageOf(f, report.url));
+      const item = items[n - 1];
+      if (!item) return;
+      if (member) {
+        setCurrentUrl(pageOf(member, report.url));
+        return;
+      }
+      const candidates = membersOf(item);
+      if (!candidates.some((f) => marksFor(currentUrl, [f], numberOf).length)) {
+        setCurrentUrl(pageOf(candidates[0], report.url));
+      }
     },
-    [currentUrl, report],
+    [currentUrl, items, numberOf, report.url],
   );
 
   // Select from the preview: scroll the matching card into view.
@@ -175,6 +199,9 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
           <strong>
             {report.findings.length} issues — {critical} critical, {major} major
           </strong>
+          {items.length < report.findings.length && (
+            <span className="muted small">grouped into {items.length} cards</span>
+          )}
           <span className="muted small">
             {report.pagesCrawled} pages crawled
             {report.pagesUnreachable.length > 0 && `, ${report.pagesUnreachable.length} unreachable`}
@@ -222,15 +249,37 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
               <p className="muted">Every checker passed on the {report.pagesCrawled} pages crawled.</p>
             </div>
           )}
-          {report.findings.map((f, i) => {
-            const n = i + 1;
+          {items.map((item) => {
+            const n = item.n;
+            const setRef = (el: HTMLElement | null) => {
+              if (el) cards.current.set(n, el);
+              else cards.current.delete(n);
+            };
+            if (item.kind === "group") {
+              const fix = report.fixes.find((d) => item.members.some((m) => m.id === d.findingId));
+              return (
+                <GroupCard
+                  key={item.key}
+                  ref={setRef}
+                  n={n}
+                  title={item.title}
+                  severity={item.severity}
+                  members={item.members}
+                  explanation={report.explanations[item.lead.id]}
+                  fix={fix}
+                  approved={!!fix && approved.has(fix.findingId)}
+                  selected={selectedN === n}
+                  onSelect={() => selectFromReport(n)}
+                  onPick={(m) => selectFromReport(n, m)}
+                  onApprove={() => fix && setApproved(new Set([...approved, fix.findingId]))}
+                />
+              );
+            }
+            const f = item.finding;
             return (
               <FindingCard
                 key={f.id}
-                ref={(el) => {
-                  if (el) cards.current.set(n, el);
-                  else cards.current.delete(n);
-                }}
+                ref={setRef}
                 n={n}
                 finding={f}
                 explanation={report.explanations[f.id]}
