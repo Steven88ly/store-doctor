@@ -72,9 +72,9 @@ export async function POST(req: Request) {
   // req.signal fires when the client disconnects: the crawl stops then.
   // The per-store lock is held until the stream finishes, not just
   // until the response starts.
-  const stream = createAuditStream(async (onProgress) => {
+  const stream = createAuditStream(async (onProgress, onLive) => {
     try {
-      return await runAudit(parsed.href, { signal: req.signal, onProgress });
+      return await runAudit(parsed.href, { signal: req.signal, onProgress, onLive });
     } finally {
       release();
     }

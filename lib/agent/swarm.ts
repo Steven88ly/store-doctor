@@ -70,6 +70,12 @@ export function swarmCandidates(findings: Finding[], include: (f: Finding) => bo
 
 type Assignment = Map<AgentSkill, Finding[]>;
 
+/** Live hooks for the UI: the lead agent's plan, and each specialist's steps as they happen. */
+export interface SwarmLive {
+  onPlan?: (p: { wave: 1 | 2; by: SwarmPlan["by"]; agents: { skill: string; label: string; findings: string[] }[] }) => void;
+  onStep?: (agent: { wave: 1 | 2; skill: string; label: string }, step: AgentStep) => void;
+}
+
 /** Add a finding to its skill's list, within the per-skill and total caps. */
 function assign(plan: Assignment, skill: AgentSkill, f: Finding): void {
   const total = [...plan.values()].reduce((n, l) => n + l.length, 0);
@@ -154,6 +160,7 @@ async function runSpecialist(
   callModel: ToolModelCall,
   wave: 1 | 2,
   signal?: AbortSignal,
+  onStep?: SwarmLive["onStep"],
 ): Promise<{ run: SwarmAgentRun; notes: InvestigationNote[]; stripped: string[] }> {
   const started = Date.now();
   const tools = makeTools(ctx).filter((t) => skill.tools.includes(t.name));
@@ -171,6 +178,7 @@ async function runSpecialist(
       json: true,
       maxTokens: 500,
       signal,
+      onStep: onStep && ((step) => onStep({ wave, skill: skill.name, label: skill.label }, step)),
     });
     ({ answer, steps, stopReason } = r);
   } catch (err) {
@@ -194,14 +202,15 @@ export async function runSwarm(
   findings: Finding[],
   ctx: Omit<ToolContext, "cards">,
   callModel: ToolModelCall,
-  opts: { wave: 1 | 2; include?: (f: Finding) => boolean; signal?: AbortSignal },
+  opts: { wave: 1 | 2; include?: (f: Finding) => boolean; signal?: AbortSignal } & SwarmLive,
 ): Promise<Investigation | null> {
   const candidates = swarmCandidates(findings, opts.include);
   if (candidates.length === 0) return null;
   const { plan, by, reason } = await leadPlan(candidates, callModel);
+  opts.onPlan?.({ wave: opts.wave, by, agents: [...plan].map(([s, l]) => ({ skill: s.name, label: s.label, findings: l.map((f) => clip(f.title, 80)) })) });
   const cards = findings.slice(0, 40).map((f, i) => ({ n: i + 1, finding: f, pages: f.affectedUrls.length || 1 }));
   const runs = await Promise.all(
-    [...plan].map(([skill, targets]) => runSpecialist(skill, targets, { ...ctx, cards }, callModel, opts.wave, opts.signal)),
+    [...plan].map(([skill, targets]) => runSpecialist(skill, targets, { ...ctx, cards }, callModel, opts.wave, opts.signal, opts.onStep)),
   );
   return {
     notes: runs.flatMap((r) => r.notes),

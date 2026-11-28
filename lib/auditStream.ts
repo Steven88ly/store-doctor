@@ -2,6 +2,7 @@
  * Turn an audit run into an NDJSON stream (one JSON object per line):
  *
  *   {"type":"progress","phase":"crawl","message":"…","done":3,"total":38}
+ *   {"type":"page" | "findings" | "shot" | "plan" | "agent", …}   — the live view (lib/live.ts)
  *   …
  *   {"type":"report","report":{…}}      — or —
  *   {"type":"error","error":"…"}
@@ -14,10 +15,11 @@
  */
 
 import { AuditError, type AuditProgress, type AuditReport } from "./orchestrator";
+import type { LiveEvent } from "./live";
 import { safeErrorLabel } from "./urlGuard";
 
 export function createAuditStream(
-  run: (onProgress: (p: AuditProgress) => void) => Promise<AuditReport>,
+  run: (onProgress: (p: AuditProgress) => void, onLive: (e: LiveEvent) => void) => Promise<AuditReport>,
 ): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
   return new ReadableStream<Uint8Array>({
@@ -32,7 +34,7 @@ export function createAuditStream(
         }
       };
       try {
-        const report = await run((p) => send({ type: "progress", ...p }));
+        const report = await run((p) => send({ type: "progress", ...p }), (e) => send(e));
         send({ type: "report", report });
       } catch (err) {
         if (err instanceof AuditError) {

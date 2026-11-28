@@ -36,6 +36,12 @@ fix worked.
   checker measured, contains a link or markup, or raises an issue no
   checker found (no "your checkout is broken" on a healthy store). Without an API key the app runs in a
   labelled raw-findings mode.
+- **Watch it work.** No loading screen: the store is on the left as it's
+  read (a safe, script-free preview, pins popping onto what's wrong),
+  then what a phone shows in the real browser. On the right, issues
+  appear the moment a checker finds them and the agents' tool calls
+  scroll by. The live view is built from pages the crawl already
+  downloaded, so it costs the store no extra requests.
 - **Agent swarm.** A lead agent reads the ranked findings and assigns
   the ones worth investigating to five specialist agents (page health,
   broken links, SEO & content, speed & mobile, trust & accessibility).
@@ -205,7 +211,7 @@ because the audit API only accepts public URLs.
 npm test
 ```
 
-371 tests across the agents (swarm planning and parallelism, tool loop limits, read-only tools, citation and "it's fixed" guards), checkers, ranking, synthesis guards, fixer guards,
+376 tests across the live view (sanitized previews, no extra requests), the agents (swarm planning and parallelism, tool loop limits, read-only tools, citation and "it's fixed" guards), checkers, ranking, synthesis guards, fixer guards,
 re-verify, discovery/robots, the per-host scheduler (concurrency,
 Crawl-delay, 429 back-off, budget), bot walls and password pages, the
 chat guards, model telemetry and spend caps, the URL guard,

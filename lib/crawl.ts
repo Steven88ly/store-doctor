@@ -578,6 +578,8 @@ function isPasswordPage(finalUrl: string): boolean {
 export async function staticFetch(
   url: string,
   fetcher: PoliteFetcher,
+  /** Sees the page's HTML once it's known to be a real store page (the live preview). */
+  onHtml?: (html: string, finalUrl: string) => void,
 ): Promise<PageFacts> {
   let res: Response;
   let finalUrl: string;
@@ -610,6 +612,7 @@ export async function staticFetch(
     return { ...unreachableFacts(url, `page too large (over ${MAX_PAGE_BYTES / 1024 / 1024} MB)`), httpStatus: res.status };
   }
   if (isBotWall(res, finalUrl, html.slice(0, 20_000))) return skippedFacts(url, "bot-wall");
+  onHtml?.(html, finalUrl);
   return { ...parsePageFacts(html, url), httpStatus: res.status };
 }
 

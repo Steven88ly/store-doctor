@@ -95,6 +95,8 @@ export async function runAgent(opts: {
   json?: boolean;
   maxTokens?: number;
   signal?: AbortSignal;
+  /** Called as each step happens (live UI). */
+  onStep?: (step: AgentStep) => void;
 }): Promise<AgentRun> {
   const { tools, limits } = opts;
   const byName = new Map(tools.map((t) => [t.name, t]));
@@ -104,6 +106,10 @@ export async function runAgent(opts: {
     { role: "user", content: opts.user },
   ];
   const steps: AgentStep[] = [];
+  const addStep = (step: AgentStep) => {
+    steps.push(step);
+    opts.onStep?.(step);
+  };
   let networkCalls = 0;
   let stopReason: AgentRun["stopReason"] = "no-answer";
 
@@ -135,7 +141,7 @@ export async function runAgent(opts: {
       // something it can't have still runs out of steps.
       if (!tool) {
         reply({ error: `No tool named ${clip(call.name, 60)}.` });
-        steps.push({ n: steps.length + 1, tool: clip(call.name, 60), args: null, ok: false, evidence: `${clip(call.name, 60)}: no such tool, refused`, ms: 0 });
+        addStep({ n: steps.length + 1, tool: clip(call.name, 60), args: null, ok: false, evidence: `${clip(call.name, 60)}: no such tool, refused`, ms: 0 });
         continue;
       }
       let args: unknown;
@@ -143,12 +149,12 @@ export async function runAgent(opts: {
         args = tool.schema.parse(JSON.parse(call.arguments || "{}"));
       } catch {
         reply({ error: "Invalid arguments for this tool." });
-        steps.push({ n: steps.length + 1, tool: tool.name, args: null, ok: false, evidence: `${tool.name}: invalid arguments, refused`, ms: 0 });
+        addStep({ n: steps.length + 1, tool: tool.name, args: null, ok: false, evidence: `${tool.name}: invalid arguments, refused`, ms: 0 });
         continue;
       }
       if (tool.network && networkCalls >= limits.maxNetworkCalls) {
         reply({ error: "Network budget for this question is used up — answer from what you have." });
-        steps.push({ n: steps.length + 1, tool: tool.name, args, ok: false, evidence: `${tool.name}: network budget used up, refused`, ms: 0 });
+        addStep({ n: steps.length + 1, tool: tool.name, args, ok: false, evidence: `${tool.name}: network budget used up, refused`, ms: 0 });
         continue;
       }
       if (tool.network) networkCalls++;
@@ -157,11 +163,11 @@ export async function runAgent(opts: {
         const remaining = Math.max(1, Math.min(limits.toolTimeoutMs ?? 12_000, deadline - Date.now()));
         const out = await withTimeout(tool.run(args), remaining);
         reply(out.result);
-        steps.push({ n: steps.length + 1, tool: tool.name, args, ok: true, evidence: out.evidence, check: out.check, ms: Date.now() - started });
+        addStep({ n: steps.length + 1, tool: tool.name, args, ok: true, evidence: out.evidence, check: out.check, ms: Date.now() - started });
       } catch (err) {
         const msg = err instanceof Error && /^[\w\s'’.,()-]{1,80}$/.test(err.message) ? err.message : "tool failed";
         reply({ error: msg });
-        steps.push({ n: steps.length + 1, tool: tool.name, args, ok: false, evidence: `${tool.name}: ${msg}`, ms: Date.now() - started });
+        addStep({ n: steps.length + 1, tool: tool.name, args, ok: false, evidence: `${tool.name}: ${msg}`, ms: Date.now() - started });
       }
     }
   }

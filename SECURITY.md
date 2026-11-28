@@ -37,6 +37,12 @@ become a proxy into private networks), the audited store's goodwill
   (`script-src 'none'`, `base-uri` pinned to the store); and renders the
   page in `<iframe srcdoc sandbox="allow-same-origin">` without
   `allow-scripts`.
+- **Live audit view** → page previews streamed during the audit go
+  through the same sanitizer, CSP and script-less sandboxed iframe as
+  `/api/snapshot`, are built from HTML the crawl already fetched (no
+  extra requests), and are capped (300 KB each, at most one every 1.2 s;
+  raw HTML for previews is held in memory for at most 50 pages).
+  Mid-crawl issues come only from checkers that are sound on one page.
 - **Prompt injection via store text** (link text, headings and console
   errors reach the synthesizer as quoted evidence; page text reaches the
   fixer) → prompts mark quoted text as untrusted data and are capped

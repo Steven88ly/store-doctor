@@ -43,6 +43,14 @@ import {
 import { generateFixes, type FixDiff } from "./fixer";
 import type { Investigation } from "./agent/investigate";
 import { findingKey, mergeWaves, runSwarm } from "./agent/swarm";
+import {
+  buildPreview,
+  LIVE_MAX_FINDINGS,
+  LIVE_PREVIEW_INTERVAL_MS,
+  singlePageFindings,
+  toLive,
+  type LiveEvent,
+} from "./live";
 import type { PageRef } from "./agent/tools";
 import {
   makeModelCall,
@@ -169,6 +177,10 @@ export interface AuditDeps {
   minIntervalMs?: number;
   /** Live progress for the UI (streamed by /api/audit). */
   onProgress?: (p: AuditProgress) => void;
+  /** Live view for the UI: page previews, issues so far, screenshots, agent steps. */
+  onLive?: (e: LiveEvent) => void;
+  /** Minimum gap between live page previews (default LIVE_PREVIEW_INTERVAL_MS; tests use 0). */
+  livePreviewIntervalMs?: number;
   /** Hard cap on requests to the store and its links (default MAX_REQUESTS). */
   maxRequests?: number;
   /** Stop crawling/checking after this long (default AUDIT_DEADLINE_MS). */
@@ -249,6 +261,11 @@ async function runAuditSteps(
   const callToolModel = baseToolModel ? withTokenBudget(baseToolModel, aiUsage, AUDIT_TOKEN_BUDGET) : null;
   const maxPages = deps.maxPages ?? MAX_PAGES;
   const progress = deps.onProgress ?? (() => {});
+  const live = deps.onLive;
+  // Raw HTML of crawled pages, kept only for live previews (capped).
+  const liveHtml = new Map<string, { html: string; finalUrl: string }>();
+  let liveFound = 0;
+  let lastPreviewAt = 0;
   const warnings: string[] = [];
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
@@ -329,16 +346,34 @@ async function runAuditSteps(
       }
       const i = nextPage++;
       const url = pageUrls[i];
-      let facts = await staticFetch(url, fetcher);
+      let captured: { html: string; finalUrl: string } | null = null;
+      let facts = await staticFetch(url, fetcher, live ? (html, finalUrl) => (captured = { html, finalUrl }) : undefined);
       checkCancelled(); // a cancelled fetch looks "unreachable" — don't record it
       if (!facts.unreachable && !facts.skipped && crawlRoom() > 0) {
         facts = await resolveImageSizes(facts, fetcher, imageSizeCache, crawlRoom());
       }
       results[i] = facts;
+      if (live && captured && !facts.unreachable && !facts.skipped) emitPageLive(facts, captured);
       pagesDone++;
       progress({ phase: "crawl", message: `Reading pages: ${pagesDone} of ${pageUrls.length}`, done: pagesDone, total: pageUrls.length, url });
     }
   };
+  // Live view: the page just read, with the issues it shows on its own.
+  function emitPageLive(facts: PageFacts, page: { html: string; finalUrl: string }) {
+    if (!live) return;
+    if (liveHtml.size < 50 && page.html.length <= 1_000_000) liveHtml.set(facts.url, page);
+    const found = singlePageFindings(facts);
+    const fresh = found.slice(0, Math.max(0, LIVE_MAX_FINDINGS - liveFound));
+    liveFound += fresh.length;
+    if (fresh.length > 0) live({ type: "findings", mode: "add", stage: "crawl", findings: fresh.map(toLive) });
+    const now = Date.now();
+    if (now - lastPreviewAt < (deps.livePreviewIntervalMs ?? LIVE_PREVIEW_INTERVAL_MS) && !fresh.some((f) => f.severity === "critical")) return;
+    const preview = buildPreview(page.html, page.finalUrl, facts.url, found, "reading");
+    if (preview) {
+      lastPreviewAt = now;
+      live(preview);
+    }
+  }
   await Promise.all(Array.from({ length: Math.max(1, fetcher.storeInFlightCap) }, crawlWorker));
   checkCancelled();
   const fetched = results.filter((p): p is PageFacts => p !== undefined);
@@ -395,7 +430,13 @@ async function runAuditSteps(
   const startSwarmWave = (wave: 1 | 2, all: Finding[], include?: (f: Finding) => boolean) => {
     if (!swarm.startedAt) swarm.startedAt = Date.now();
     swarm.running++;
-    const wave_ = runSwarm(all, toolCtx, callToolModel!, { wave, include, signal: deps.signal })
+    const wave_ = runSwarm(all, toolCtx, callToolModel!, {
+      wave,
+      include,
+      signal: deps.signal,
+      onPlan: live && ((p) => live({ type: "plan", ...p })),
+      onStep: live && ((a, step) => live({ type: "agent", ...a, tool: step.tool, ok: step.ok, evidence: step.evidence })),
+    })
       .catch((err) => {
         if (err instanceof CancelledError) throw err;
         warnings.push(`The investigation agents failed (wave ${wave}) — findings are unaffected.`);
@@ -410,8 +451,18 @@ async function runAuditSteps(
     return wave_;
   };
   const startWave1 = () => {
-    if (!callToolModel || outOfTime()) return;
+    if (!callToolModel && !live) return;
     const tier1 = rankFindings(runAllCheckers(pages, new Map()));
+    if (live) {
+      // Every Tier 1 issue now (links included), and the page with the worst one.
+      live({ type: "findings", mode: "replace", stage: "tier1", findings: tier1.slice(0, LIVE_MAX_FINDINGS).map(toLive) });
+      const worst = tier1[0];
+      const where = worst && (worst.evidence[0]?.url || worst.affectedUrls[0]);
+      const page = where ? liveHtml.get(where) : undefined;
+      const preview = page && buildPreview(page.html, page.finalUrl, where!, tier1, "found");
+      if (preview) live(preview);
+    }
+    if (!callToolModel || outOfTime()) return;
     tier1Keys = new Set(tier1.map(findingKey));
     if (tier1.some((f) => f.severity !== "minor")) wave1 = startSwarmWave(1, tier1);
   };
@@ -528,6 +579,7 @@ async function runAuditSteps(
         const render = await renderer.render(page.url);
         rendered++;
         renders.set(page.url, render);
+        if (live && render.available && render.mobileScreenshot) live({ type: "shot", url: page.url, image: render.mobileScreenshot });
         if (render.available) renderAvailable = true;
         else renderUnavailableReason = render.unavailableReason;
         // Chromium can't launch at all: no point trying every page.

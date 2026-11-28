@@ -1,15 +1,16 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Workspace } from "./components/Workspace";
-import { AuditLoader, type ProgressEvent } from "./components/AuditLoader";
+import { applyLive, EMPTY_LIVE, LiveAudit, type LiveState, type ProgressEvent } from "./components/LiveAudit";
 import { readNdjson } from "./components/ndjson";
 import type { AuditResponse } from "./components/types";
 
 /**
- * Two screens (SPEC.md §1–2, DESIGN.md): the landing card (paste a
- * store URL → run), then the workspace — store preview on the left,
- * ranked report on the right, every finding pinned where it lives.
+ * Three screens (SPEC.md §1–2, DESIGN.md): the landing card (paste a
+ * store URL → run), the live audit (the store on the left as it's read,
+ * issues and agents on the right), then the workspace — store preview
+ * on the left, ranked report on the right, every finding pinned.
  */
 
 export default function Home() {
@@ -19,6 +20,8 @@ export default function Home() {
   const [report, setReport] = useState<AuditResponse | null>(null);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [startedAt, setStartedAt] = useState(0);
+  const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
+  const abort = useRef<AbortController | null>(null);
 
   async function handleAudit(e: React.FormEvent) {
     e.preventDefault();
@@ -26,12 +29,16 @@ export default function Home() {
     setBusy(true);
     setError(null);
     setProgress(null);
+    setLive(EMPTY_LIVE);
     setStartedAt(Date.now());
+    const controller = new AbortController();
+    abort.current = controller;
     try {
       const res = await fetch("/api/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: url.trim() }),
+        signal: controller.signal,
       });
       // Validation errors (bad URL, rate limit) arrive as plain JSON.
       if (!res.ok || !res.body) {
@@ -43,7 +50,9 @@ export default function Home() {
       await readNdjson(res.body, (line) => {
         const msg = line as { type: string; error?: string; report?: AuditResponse } & ProgressEvent;
         if (msg.type === "progress") setProgress(msg);
-        else if (msg.type === "report" && msg.report) {
+        else if (msg.type === "page" || msg.type === "findings" || msg.type === "shot" || msg.type === "plan" || msg.type === "agent") {
+          setLive((s) => applyLive(s, line as Record<string, unknown>));
+        } else if (msg.type === "report" && msg.report) {
           finished = true;
           setReport(msg.report);
         } else if (msg.type === "error") {
@@ -53,14 +62,19 @@ export default function Home() {
       });
       if (!finished) throw new Error("The audit stopped before finishing — try again.");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Audit failed.");
+      // Cancelled by the user: back to the form, no error.
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Audit failed.");
     } finally {
+      abort.current = null;
       setBusy(false);
     }
   }
 
   if (report) {
     return <Workspace report={report} onReset={() => setReport(null)} />;
+  }
+  if (busy) {
+    return <LiveAudit storeUrl={url.trim()} startedAt={startedAt} progress={progress} live={live} onCancel={() => abort.current?.abort()} />;
   }
 
   return (
@@ -89,11 +103,10 @@ export default function Home() {
         </button>
         <p className="muted small">
           Public storefront pages only — no login, no admin access, no customer data. Max 50 pages,
-          1 request per second, robots.txt respected.
+          a few polite requests at a time, robots.txt respected. You&apos;ll watch the store being read.
         </p>
       </form>
 
-      {busy && <AuditLoader event={progress} startedAt={startedAt} storeUrl={url.trim()} />}
       {error && (
         <p className="warning" role="alert">
           {error}
