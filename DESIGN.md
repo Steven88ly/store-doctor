@@ -1,17 +1,20 @@
 # Store Doctor — Design spec (for Claude)
 
-Same visual direction as FinCoach and the resume app (DESIGN.md
-there): one system, three apps. A reviewer opening all three
-projects should feel the same hand. Wealthsimple-inspired — warm
-paper neutrals, editorial serif display type with a quiet sans for
-UI, dark pill buttons, hairline dividers, generous whitespace.
-Inspired by, not a copy: no logo, no Wealthsimple wordmark, no
-proprietary fonts (Tiempos and The Future are commercial — use the
-free stand-ins below), no brand assets.
+Store Doctor has its own look now (it no longer shares the
+Wealthsimple-style system with FinCoach and the resume app). The
+landing works like a chat app's empty state: a quiet canvas, one
+question, one composer. Clinical neutrals, one healthy-signal green,
+light by default and dark when the system asks for it.
 
 ## Page structure — the audit app (two screens, desktop-first, works on mobile)
 
-**Screen 1 — landing:** items 1–3 below, single 760px column.
+**Screen 1 — landing:** chat-style. "Store Doctor" wordmark top-left;
+the question "What's costing this store money?" centred above a
+720px composer (URL field + round send button). A vital-signs line
+runs along the composer's top edge: flat until the URL is valid, then
+it draws one heartbeat and the send button turns green. Under the
+composer: "Ready to audit {host}" or the error. The politeness note
+is the footer line. Bare hosts ("shop.example.com") get https:// added.
 
 **Screen 2 — workspace** (after the audit returns): full width.
 - **Top bar:** wordmark + store host, "14 issues — 3 critical,
@@ -57,32 +60,30 @@ The items below are the building blocks of both screens.
    button. Approving shows "Approved — re-verification runs on
    the next audit" instead of the button.
 
-## Visual tokens (shared with FinCoach + resume app)
+## Visual tokens
 
-- **Type:** serif display + sans body. Display (name, section
-  headings): a warm serif — Fraunces or Newsreader from Google
-  Fonts, Georgia as the fallback — 32px for the page title, 20px
-  semibold for card headings. Body and UI: Inter if available,
-  else system-ui, 14–15px. Numbers always tabular-nums.
-- **Colour:** warm paper, not cool white. Background Linen Cream
-  (#FAF8F5), cards Paper White (#FCFCFC), hairline borders Stone
-  (#E4E2E1), text Graphite Ink (#32302F — warm, not pure black),
-  muted text Pebble (#686664). Severity: critical #B91C1C, major
-  #B45309, minor #57534E. No gradients, no purple AI glow.
-- **Buttons:** dark pill buttons — Charcoal (#09090A) fill, Paper
-  White text, fully rounded (pill radius), no shadow. Secondary
-  buttons are outlined pills (1px Graphite border, transparent
-  fill). No square buttons anywhere.
-- **Spacing:** 24px card padding, 24px gaps between cards, max
-  width 760px centred. Cards: 12px radius, 1px hairline border,
-  no shadows. Finding cards get a 4px left border in their
-  severity colour. Whitespace carries the hierarchy.
+- **Type:** Bricolage Grotesque (display: greeting, wordmark, h1/h2,
+  600 weight, tight tracking) + IBM Plex Sans (UI and body, 15px) +
+  IBM Plex Mono (code in evidence only). All via `next/font`, self-
+  hosted. Sentence case everywhere — no all-caps labels. Numbers
+  tabular-nums.
+- **Colour** (light / dark, tokens in `app/globals.css`): Canvas
+  #FFFFFF / #0E1318, Surface #F4F6F7 / #161D24, Line #E1E5E9 /
+  #26313C, Ink #17202B / #E5EAEF, Slate (muted) #5A6573 / #97A3B0,
+  Pulse (accent) #0F9D74 / #34D39E. Severity critical #B91C1C /
+  #F87171, major #B45309 / #FBBF24, minor #57606B / #9CA3AF. The
+  accent is for the one "go" action, the trace, focus rings, progress
+  and "fixed" states — nothing else. No decorative gradients.
+- **Buttons:** pills. Primary is Ink fill; secondary is a 1px outline.
+  The landing send button is a 40px green circle with an arrow icon.
+- **Shape:** composer 24px radius, cards 16px, inputs 10px. Hairline
+  borders, no card shadows. Finding cards keep a 4px severity left
+  border. The store preview stays white in both themes — it's the
+  store's own page.
 - **Evidence:** small muted text in a bordered box, one line per
-  evidence item — URL, selector, measured value, tier. The
-  evidence is the product; make it easy to read, not hidden.
-- **Diffs:** Before in a light-red wash, After in a light-green
-  wash, monospace-free plain text. The diff is the thing a reviewer
-  will look at — don't bury it.
+  item — URL, selector, measured value, tier. Easy to read, not hidden.
+- **Diffs:** Before on a red wash, After on a green wash (tokens
+  `--bad-*` / `--ok-*`, themed). Don't bury the diff.
 
 ## States (all must exist — a demo with no error state looks unfinished)
 
@@ -113,6 +114,7 @@ The items below are the building blocks of both screens.
   No horizontal overflow.
 - Accessibility: labels on every input, focus-visible outlines,
   sufficient contrast on muted text, heading order h1 → h2 → h3.
-- **Cut:** no dark-mode toggle, no animations beyond a 150ms
-  hover, no extra pages, no charts. If it doesn't help a reviewer
+- **Cut:** no dark-mode toggle (dark follows the system), no motion
+  beyond 150ms hovers, the landing heartbeat and the existing live-audit
+  cues, all off under reduced motion. No extra pages, no charts. If it doesn't help a reviewer
   judge the engineering, it doesn't ship Thursday.

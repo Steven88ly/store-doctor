@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { Workspace } from "./components/Workspace";
 import { applyLive, EMPTY_LIVE, LiveAudit, type LiveState, type ProgressEvent } from "./components/LiveAudit";
 import { readNdjson } from "./components/ndjson";
+import { Trace } from "./components/Trace";
 import type { AuditResponse } from "./components/types";
 
 /**
@@ -12,6 +13,21 @@ import type { AuditResponse } from "./components/types";
  * issues and agents on the right), then the workspace — store preview
  * on the left, ranked report on the right, every finding pinned.
  */
+
+/** People paste bare hosts ("shop.example.com"); assume https. */
+function normalize(raw: string): string {
+  const t = raw.trim();
+  if (!t) return "";
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
+}
+
+function hostOf(u: string): string {
+  try {
+    return new URL(u).host;
+  } catch {
+    return u;
+  }
+}
 
 export default function Home() {
   const [url, setUrl] = useState("");
@@ -22,10 +38,12 @@ export default function Home() {
   const [startedAt, setStartedAt] = useState(0);
   const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
   const abort = useRef<AbortController | null>(null);
+  const target = normalize(url);
+  const valid = /^https?:\/\/\S+\.\S+/.test(target);
 
   async function handleAudit(e: React.FormEvent) {
     e.preventDefault();
-    if (!url.trim() || busy) return;
+    if (!valid || busy) return;
     setBusy(true);
     setError(null);
     setProgress(null);
@@ -37,7 +55,7 @@ export default function Home() {
       const res = await fetch("/api/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: target }),
         signal: controller.signal,
       });
       // Validation errors (bad URL, rate limit) arrive as plain JSON.
@@ -74,44 +92,60 @@ export default function Home() {
     return <Workspace report={report} onReset={() => setReport(null)} />;
   }
   if (busy) {
-    return <LiveAudit storeUrl={url.trim()} startedAt={startedAt} progress={progress} live={live} onCancel={() => abort.current?.abort()} />;
+    return <LiveAudit storeUrl={target} startedAt={startedAt} progress={progress} live={live} onCancel={() => abort.current?.abort()} />;
   }
 
   return (
-    <main>
-      <h1>Store Doctor</h1>
-      <p className="muted">
-        Paste in a store URL. Get a ranked list of what&apos;s costing that merchant money — each
-        finding with the exact evidence, pinned on the page where it lives.
-      </p>
+    <main className="landing">
+      <header className="landing-top">
+        <span className="wordmark">Store Doctor</span>
+      </header>
 
-      <form className="card" onSubmit={handleAudit}>
-        <label htmlFor="store-url" className="small">
-          Store URL
-        </label>
-        <input
-          id="store-url"
-          type="url"
-          placeholder="https://example-store.myshopify.com"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          disabled={busy}
-          required
-        />
-        <button type="submit" disabled={!/^https?:\/\/\S+\.\S+/.test(url.trim()) || busy}>
-          {busy ? "Auditing…" : "Run audit"}
-        </button>
-        <p className="muted small">
-          Public storefront pages only — no login, no admin access, no customer data. Max 50 pages,
-          a few polite requests at a time, robots.txt respected. You&apos;ll watch the store being read.
-        </p>
-      </form>
+      <div className="landing-center">
+        <h1 className="greeting">What&apos;s costing this store money?</h1>
 
-      {error && (
-        <p className="warning" role="alert">
-          {error}
+        <form className={`composer${error ? " has-error" : ""}`} onSubmit={handleAudit}>
+          <Trace ready={valid} />
+          <label htmlFor="store-url" className="visually-hidden">
+            Store URL
+          </label>
+          <input
+            id="store-url"
+            type="text"
+            inputMode="url"
+            autoComplete="url"
+            autoCapitalize="off"
+            spellCheck={false}
+            placeholder="Paste a store link, like https://shop.example.com"
+            value={url}
+            onChange={(e) => {
+              setUrl(e.target.value);
+              if (error) setError(null);
+            }}
+            disabled={busy}
+            aria-describedby="composer-help"
+            aria-invalid={error ? true : undefined}
+            required
+          />
+          <div className="composer-row">
+            <span className="composer-note">Checks up to 50 public pages</span>
+            <button type="submit" className="send" disabled={!valid || busy} aria-label="Run audit">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+                <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          </div>
+        </form>
+
+        <p id="composer-help" className={`composer-help${error ? " warning" : ""}`} role={error ? "alert" : undefined} aria-live="polite">
+          {error ?? (valid ? `Ready to audit ${hostOf(target)}` : "")}
         </p>
-      )}
+      </div>
+
+      <footer className="landing-foot">
+        Public storefront pages only. No login, no admin access, no customer data. Requests are polite and
+        robots.txt is respected.
+      </footer>
     </main>
   );
 }
