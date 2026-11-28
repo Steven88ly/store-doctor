@@ -59,7 +59,7 @@ export function AuditLoader({ event, startedAt, storeUrl }: { event: ProgressEve
     current === "render"
       ? [...STEPS.slice(0, 3), { phase: "render" as const, label: "Render key pages" }, STEPS[3]]
       : current === "investigate"
-        ? [...STEPS.slice(0, 3), { phase: "investigate" as const, label: "Investigate (agent)" }, STEPS[3]]
+        ? [...STEPS.slice(0, 3), { phase: "investigate" as const, label: "Specialist agents (in parallel)" }, STEPS[3]]
         : STEPS;
   const at = ORDER.indexOf(current);
   const counted = event?.total !== undefined && event.total > 0 && event.done !== undefined;

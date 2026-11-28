@@ -226,6 +226,9 @@ button.link-button { background: none; border: 0; padding: 0; color: var(--text)
 /* Speed & AI usage */
 .usage { margin-top: 10px; }
 .usage summary { cursor: pointer; }
+.swarm-agents { list-style: none; padding: 0; margin: 8px 0 0; }
+.swarm-agents > li { padding: 6px 0; border-top: 1px solid var(--border, #e6e3df); }
+.swarm-agents .agent-steps { margin-top: 4px; }
 .usage-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 13px; }
 .usage-table th, .usage-table td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--border, #e6e3df); }
 .usage-table th { font-weight: 600; color: var(--muted); }

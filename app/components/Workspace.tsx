@@ -7,6 +7,7 @@ import { buildDisplayItems, numberByFinding, type DisplayItem } from "./displayI
 import { StorePreview } from "./StorePreview";
 import { ChatPanel } from "./ChatPanel";
 import { AiUsagePanel } from "./AiUsagePanel";
+import { AgentSwarm } from "./AgentTrace";
 import type { AuditResponse, Finding, ModelUsage, PageMark, VerifyState } from "./types";
 
 /**
@@ -247,6 +248,16 @@ export function Workspace({ report, onReset }: { report: AuditResponse; onReset:
                 </p>
               )}
               {report.warnings.length > 0 && <p className="muted small">{report.warnings.join(" ")}</p>}
+              {report.investigation?.agents && (
+                <AgentSwarm
+                  plans={report.investigation.plans ?? []}
+                  agents={report.investigation.agents}
+                  cardOf={(id) => {
+                    const i = items.findIndex((it) => membersOf(it).some((m) => m.id === id));
+                    return i >= 0 ? i + 1 : null;
+                  }}
+                />
+              )}
               <AiUsagePanel timings={report.timings} usage={usage} />
             </div>
           )}

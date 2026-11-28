@@ -36,11 +36,15 @@ fix worked.
   checker measured, contains a link or markup, or raises an issue no
   checker found (no "your checkout is broken" on a healthy store). Without an API key the app runs in a
   labelled raw-findings mode.
-- **Investigation agent.** After the checkers rank the findings, an
-  agent digs into the most serious ones with read-only tools. For a
-  broken link, it re-checks the link, searches the crawled pages and
-  recommends the page it probably meant ("point it at Herringbone Wool
-  Scarf, /products/wool-scarf"). Each note shows the tool calls it rests on.
+- **Agent swarm.** A lead agent reads the ranked findings and assigns
+  the ones worth investigating to five specialist agents (page health,
+  broken links, SEO & content, speed & mobile, trust & accessibility).
+  The specialists run in parallel, each with only its own read-only
+  tools. For a broken link, the broken-link agent re-checks the link,
+  searches the crawled pages and recommends the page it probably meant
+  ("point it at Herringbone Wool Scarf, /products/wool-scarf"). Each
+  note shows the tool calls it rests on, and the report shows the
+  lead agent's plan and every specialist's steps.
 - **Ask about the report.** A side chat agent answers questions ("is
   the scarf link still broken?") and can investigate before answering:
   read the report, check a link, read a store page, re-verify a card.
@@ -104,12 +108,19 @@ flowchart LR
   it may politely talk to the store, not by reasoning, so it uses plain
   parallel workers behind a per-host scheduler (`PoliteFetcher` in
   `lib/crawl.ts`). Agents are used where judgment helps: choosing what
-  to look into next. They run a bounded tool loop (`lib/agent/loop.ts`):
+  to look into next. Each specialist is a *skill* (`lib/agent/skills.ts`:
+  the findings it owns, its method, its tools, its caps). The lead agent's
+  plan is validated in code (real skills, real findings, caps) and falls
+  back to code routing if it fails (`lib/agent/swarm.ts`). Wave 1 starts
+  on the Tier 1 findings while the browser is still rendering. Wave 2
+  takes the findings only the render produced, in parallel with the
+  summary and fix drafts, so the swarm adds little wall-clock time.
+  Every agent runs a bounded tool loop (`lib/agent/loop.ts`):
   the model picks a tool, code validates the arguments and runs it, and
   the result goes back. The rule is that the model picks tools and the
   tools produce the facts. All tools are read-only and go through the
-  same fetcher, URL policy and request budget. Limits: 10 steps / 6
-  requests / 20 s per audit, 5 steps / 3 requests / 20 s per chat
+  same fetcher, URL policy and request budget. Limits: 6 steps / 4
+  requests / 20 s per specialist, at most 6 findings per wave, 5 steps / 3 requests / 20 s per chat
   question. Temperature is 0, so a report investigates the same way twice.
 - **Agent text is checked like everything else.** A number must come
   from a checker or a tool result. An issue topic must be backed by a
@@ -194,7 +205,7 @@ because the audit API only accepts public URLs.
 npm test
 ```
 
-362 tests across the agents (tool loop limits, read-only tools, citation and "it's fixed" guards), checkers, ranking, synthesis guards, fixer guards,
+371 tests across the agents (swarm planning and parallelism, tool loop limits, read-only tools, citation and "it's fixed" guards), checkers, ranking, synthesis guards, fixer guards,
 re-verify, discovery/robots, the per-host scheduler (concurrency,
 Crawl-delay, 429 back-off, budget), bot walls and password pages, the
 chat guards, model telemetry and spend caps, the URL guard,
@@ -223,7 +234,7 @@ lib/
   fixer.ts               fix diffs + no-new-facts guard
   reverify.ts            re-crawl and confirm / re-open
   chat.ts                chat answers (agent + fallback) + guards
-  agent/                 tool loop, read-only tools, evidence guard, audit investigation
+  agent/                 tool loop, read-only tools, evidence guard, skills, lead agent + swarm
   model.ts               model calls, telemetry, spend caps
   orchestrator.ts        the audit loop, budget and deadline
   urlGuard.ts, ipRanges.ts   SSRF guard, rate limits, CSRF check

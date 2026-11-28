@@ -57,7 +57,12 @@ export interface AuditResponse {
   /** Every model call the audit made. Absent in older reports. */
   aiUsage?: ModelUsage[];
   /** The investigation agent's notes (absent/null when it didn't run). */
-  investigation?: { notes: InvestigationNoteData[]; steps: AgentStep[] } | null;
+  investigation?: {
+    notes: InvestigationNoteData[];
+    steps: AgentStep[];
+    plans?: { wave: 1 | 2; by: "lead-agent" | "code"; reason?: string }[];
+    agents?: SwarmAgentData[];
+  } | null;
   /** Crawled pages with titles, for the chat agent's page search. */
   pageIndex?: { url: string; title: string | null }[];
 }
@@ -78,6 +83,17 @@ export interface AgentStep {
   tool: string;
   ok: boolean;
   evidence: string;
+}
+
+export interface SwarmAgentData {
+  wave: 1 | 2;
+  skill: string;
+  label: string;
+  findingIds: string[];
+  steps: AgentStep[];
+  stopReason: string;
+  notes: number;
+  ms: number;
 }
 
 export interface InvestigationNoteData {

@@ -13,11 +13,14 @@ const LABEL: Record<string, string> = {
   crawl: "Read pages",
   links: "Check links",
   render: "Real browser (parallel with links)",
-  investigate: "Investigation agent",
+  investigate: "Agent swarm (parallel with browser + summary)",
   synthesize: "AI summary",
   fixes: "Fix drafts",
   total: "Total",
 };
+
+/** "plan" → "Lead agent (plan)", "investigate:broken-links" → "Agent: broken-links". */
+const taskLabel = (t: string) => (t === "plan" ? "Lead agent (plan)" : t.startsWith("investigate:") ? `Agent: ${t.slice(12)}` : t);
 
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 const usd = (n: number) => (n === 0 ? "$0" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`);
@@ -65,7 +68,7 @@ export function AiUsagePanel({ timings, usage }: { timings?: { phase: string; ms
           <tbody>
             {usage.map((u, i) => (
               <tr key={i} className={u.ok ? undefined : "failed"}>
-                <td>{u.task}{u.ok ? "" : " (failed)"}</td>
+                <td>{taskLabel(u.task)}{u.ok ? "" : " (failed)"}</td>
                 <td>{u.model}</td>
                 <td className="tabular">{secs(u.latencyMs)}</td>
                 <td className="tabular">

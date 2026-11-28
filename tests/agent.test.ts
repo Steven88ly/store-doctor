@@ -271,16 +271,20 @@ describe("runAudit with the investigation agent", () => {
       if (p === "/products/merino-scarf") return new Response("", { status: 404 });
       return page("Herringbone Wool Scarf");
     };
-    const m = scripted(
-      (o) => {
-        const ids = JSON.parse((o.messages[1] as { content: string }).content).findings.map((f: { findingId: string }) => f.findingId);
-        (globalThis as { __ids?: string[] }).__ids = ids;
-        return tool("search_pages", { query: "merino scarf" });
-      },
-      () => answer({ notes: [{ findingId: (globalThis as { __ids?: string[] }).__ids![0], note: "A page named Herringbone Wool Scarf exists at /products/wool-scarf.", usedSteps: [1] }] }),
-    );
+    // The lead agent assigns the broken link; the broken-link agent searches, then notes.
+    const m = { call: (async (o) => {
+      const user = JSON.parse(o.messages[1].content as string);
+      if (o.task === "plan") {
+        const link = user.findings.find((f: { title: string }) => f.title.startsWith("Broken link"));
+        return answer({ assignments: [{ skill: "broken-links", findingIds: [link.findingId] }] });
+      }
+      if (!o.messages.some((x) => x.role === "tool")) return tool("search_pages", { query: "merino scarf" });
+      return answer({ notes: [{ findingId: user.findings[0].findingId, note: "A page named Herringbone Wool Scarf exists at /products/wool-scarf.", usedSteps: [1] }] });
+    }) as ToolModelCall };
     const report = await runAudit(O, { fetchFn: fn, minIntervalMs: 0, skipRender: true, callModel: null, callToolModel: m.call });
     expect(report.investigation?.notes).toHaveLength(1);
+    expect(report.findings.map((f) => f.id)).toContain(report.investigation!.notes[0].findingId);
+    expect(report.investigation?.plans?.[0].by).toBe("lead-agent");
     expect(report.timings.some((t) => t.phase === "investigate")).toBe(true);
     expect(report.pageIndex.some((p) => p.url.endsWith("/products/wool-scarf"))).toBe(true);
   });

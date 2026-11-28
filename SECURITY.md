@@ -81,7 +81,11 @@ become a proxy into private networks), the audited store's goodwill
   the prompt says so, the caps bound what an injected instruction could
   cause, and final text passes the guards. A note may cite only steps
   about its own finding, and an "it's fixed" claim needs a matching
-  re-verify or a live check of the broken link's own target.
+  re-verify or a live check of the broken link's own target. In the
+  audit swarm, each specialist gets only its skill's tools (a call to
+  another tool is refused), and the lead agent only assigns work: its
+  plan is validated against real skills and findings and capped (2
+  findings per specialist, 6 per wave), with code routing as the fallback.
 - **Chat** (`/api/chat`) → the store URL goes through the same checks
   as an audit (public-only, DNS resolves public, one question per store
   at a time) and gets a 12-request budget per question. No server
@@ -92,7 +96,7 @@ become a proxy into private networks), the audited store's goodwill
   are only "select" / "re-verify" buttons. Spend: 400 output tokens
   per answer, 20 questions per audit in the UI, a per-IP rate limit and
   the daily token cap.
-- **AI spend** → a per-audit token budget (40k), a per-instance daily
+- **AI spend** → a per-audit token budget (80k, shared by the summary, fix drafts and the swarm), a per-instance daily
   cap (`DAILY_TOKEN_CAP`), budget errors never retried; per-call usage
   is shown in the report.
 - **Hallucinated findings** → checkers measure deterministically, every

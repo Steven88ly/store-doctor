@@ -31,6 +31,27 @@ export interface Investigation {
   steps: AgentStep[];
   stopReason: string;
   stripped: string[];
+  /** The swarm: who planned the work, and each specialist agent's run. */
+  plans?: SwarmPlan[];
+  agents?: SwarmAgentRun[];
+}
+
+export interface SwarmPlan {
+  wave: 1 | 2;
+  /** "lead-agent" = the model assigned the work; "code" = the fallback routing did. */
+  by: "lead-agent" | "code";
+  reason?: string;
+}
+
+export interface SwarmAgentRun {
+  wave: 1 | 2;
+  skill: string;
+  label: string;
+  findingIds: string[];
+  steps: AgentStep[];
+  stopReason: string;
+  notes: number;
+  ms: number;
 }
 
 export const INVESTIGATE_LIMITS = { maxSteps: 10, maxNetworkCalls: 6, deadlineMs: 20_000, toolTimeoutMs: 8_000 };
@@ -105,15 +126,7 @@ export async function investigateFindings(
     system: INVESTIGATE_PROMPT,
     user: JSON.stringify({
       store: ctx.storeOrigin,
-      findings: targets.map((f) => ({
-        findingId: f.id,
-        severity: f.severity,
-        check: f.check,
-        title: clip(f.title, 160),
-        detail: clip(f.detail, 300),
-        linkTarget: linkTargetOf(f) ?? undefined,
-        evidence: f.evidence.slice(0, 3).map((e) => ({ page: e.url, selector: e.selector && clip(e.selector, 200), measured: clip(e.measured, 200) })),
-      })),
+      findings: findingsForAgent(targets),
     }),
     tools,
     callModel,
@@ -124,9 +137,23 @@ export async function investigateFindings(
     signal,
   });
 
+  const { notes, stripped } = notesFromAnswer(run.answer, run.steps, targets);
+  return { notes, steps: run.steps, stopReason: run.stopReason, stripped };
+}
+
+/**
+ * Parse an agent's JSON notes and keep only honest ones: about one of its
+ * own targets, citing successful steps about that finding, and with text
+ * left after the number + claim guards.
+ */
+export function notesFromAnswer(
+  answer: string | null,
+  steps: AgentStep[],
+  targets: Finding[],
+): { notes: InvestigationNote[]; stripped: string[] } {
   let parsed: { notes?: unknown } = {};
   try {
-    parsed = JSON.parse(run.answer ?? "") as typeof parsed;
+    parsed = JSON.parse(answer ?? "") as typeof parsed;
   } catch {
     // No usable notes; the steps still show what was checked.
   }
@@ -138,11 +165,24 @@ export async function investigateFindings(
     const finding = typeof findingId === "string" ? byId.get(findingId) : undefined;
     if (!finding || typeof note !== "string" || notes.some((n) => n.findingId === finding.id)) continue;
     const cited = (Array.isArray(usedSteps) ? usedSteps : [])
-      .map((n) => run.steps.find((s) => s.n === n))
+      .map((n) => steps.find((s) => s.n === n))
       .filter((s): s is AgentStep => !!s && s.ok && stepIsAbout(s, finding));
     const { cleaned, dropped } = guardText(clip(note, 400), [finding], cited);
     stripped.push(...dropped);
     if (cleaned && cited.length > 0) notes.push({ findingId: finding.id, note: cleaned, steps: cited });
   }
-  return { notes, steps: run.steps, stopReason: run.stopReason, stripped };
+  return { notes, stripped };
+}
+
+/** The findings an agent is given, as the model sees them. */
+export function findingsForAgent(targets: Finding[]) {
+  return targets.map((f) => ({
+    findingId: f.id,
+    severity: f.severity,
+    check: f.check,
+    title: clip(f.title, 160),
+    detail: clip(f.detail, 300),
+    linkTarget: linkTargetOf(f) ?? undefined,
+    evidence: f.evidence.slice(0, 3).map((e) => ({ page: e.url, selector: e.selector && clip(e.selector, 200), measured: clip(e.measured, 200) })),
+  }));
 }

@@ -1,9 +1,14 @@
 /**
  * Orchestrator — the audit loop (AGENT.md §7, §9).
  *
- * discover → crawl (Tier 1, polite) → render key pages (Tier 2)
- * → check (deterministic) → follow up on broken-link clusters
- * → synthesize (or raw-findings mode) → propose fixes.
+ * discover → crawl (Tier 1, parallel + polite) → link checks ∥ render
+ * key pages (Tier 2) → check (deterministic) → synthesize ∥ fix drafts.
+ *
+ * The agent swarm (lib/agent/swarm.ts) runs alongside: wave 1 starts on
+ * the Tier 1 findings as soon as links are checked, while the browser is
+ * still rendering; wave 2 takes findings only the render produced, in
+ * parallel with the summary and fix drafts. Without a model, the old
+ * deterministic redirect follow-up runs instead.
  *
  * The loop always terminates: page cap, per-page timeout, max 2
  * follow-up fetches per finding cluster. The model only ever sees
@@ -36,7 +41,8 @@ import {
   type Synthesis,
 } from "./synthesize";
 import { generateFixes, type FixDiff } from "./fixer";
-import { investigateFindings, type Investigation } from "./agent/investigate";
+import type { Investigation } from "./agent/investigate";
+import { findingKey, mergeWaves, runSwarm } from "./agent/swarm";
 import type { PageRef } from "./agent/tools";
 import {
   makeModelCall,
@@ -103,8 +109,8 @@ export const SKIP_ERRORS: Record<Exclude<SkipReason, "budget">, string> = {
   "rate-limited": "The store is rate-limiting automated requests right now — try again in a few minutes.",
 };
 
-/** Per-audit cap on model tokens (synthesis + fix drafts). */
-export const AUDIT_TOKEN_BUDGET = 40_000;
+/** Per-audit cap on model tokens (synthesis, fix drafts, the agent swarm). */
+export const AUDIT_TOKEN_BUDGET = 80_000;
 
 /** Same page for link reuse: no fragment, no trailing slash. */
 function normalizeHref(u: string): string {
@@ -370,6 +376,46 @@ async function runAuditSteps(
   }
   timings.push({ phase: "crawl", ms: Date.now() - phaseStart });
 
+  const pageIndex: PageRef[] = pages
+    .filter((p) => !p.unreachable)
+    .slice(0, 60)
+    .map((p) => ({ url: p.url, title: p.title ? p.title.slice(0, 200) : null }));
+  const toolCtx = {
+    storeOrigin: base.origin,
+    fetcher,
+    pageIndex,
+    crawled: new Map(pages.map((p) => [normalizeHref(p.url), p])),
+  };
+
+  // The agent swarm, wave 1: starts on the Tier 1 findings the moment
+  // links are checked, while the browser is still rendering.
+  const swarm = { running: 0, startedAt: 0 };
+  let wave1: Promise<{ inv: Investigation | null; findings: Finding[] }> | null = null;
+  let tier1Keys = new Set<string>();
+  const startSwarmWave = (wave: 1 | 2, all: Finding[], include?: (f: Finding) => boolean) => {
+    if (!swarm.startedAt) swarm.startedAt = Date.now();
+    swarm.running++;
+    const wave_ = runSwarm(all, toolCtx, callToolModel!, { wave, include, signal: deps.signal })
+      .catch((err) => {
+        if (err instanceof CancelledError) throw err;
+        warnings.push(`The investigation agents failed (wave ${wave}) — findings are unaffected.`);
+        return null;
+      })
+      .then((inv) => {
+        swarm.running--;
+        return { inv, findings: all };
+      });
+    // Awaited later; if the audit fails first, don't leave it unhandled.
+    wave_.catch(() => {});
+    return wave_;
+  };
+  const startWave1 = () => {
+    if (!callToolModel || outOfTime()) return;
+    const tier1 = rankFindings(runAllCheckers(pages, new Map()));
+    tier1Keys = new Set(tier1.map(findingKey));
+    if (tier1.some((f) => f.severity !== "minor")) wave1 = startSwarmWave(1, tier1);
+  };
+
   // 3 + 4 run at the same time: link checks (mostly other hosts) and the
   // Tier 2 render (one real browser, like one shopper) don't wait for
   // each other.
@@ -380,7 +426,8 @@ async function runAuditSteps(
       const browser = renderState.running && renderState.total > 0 ? ` · real browser: page ${renderState.done} of ${renderState.total}` : "";
       progress({ phase: "links", message: `Checking links: ${linkState.done} of ${linkState.total}${browser}`, done: linkState.done, total: linkState.total, url });
     } else if (renderState.running) {
-      progress({ phase: "render", message: `Loading page ${renderState.done} of ${renderState.total} in a real browser`, done: renderState.done, total: renderState.total, url });
+      const agents = swarm.running > 0 ? " · agents investigating" : "";
+      progress({ phase: "render", message: `Loading page ${renderState.done} of ${renderState.total} in a real browser${agents}`, done: renderState.done, total: renderState.total, url });
     }
   };
 
@@ -511,90 +558,79 @@ async function runAuditSteps(
   if (deps.skipRender) {
     warnings.push("Tier 2 render skipped — report uses Tier 1 facts only.");
     await checkLinks();
+    startWave1();
   } else {
-    await Promise.all([checkLinks(), renderKeyPages()]);
+    await Promise.all([checkLinks().then(startWave1), renderKeyPages()]);
   }
   checkCancelled();
 
-  // 5. Run the deterministic checkers.
+  // 5. Run the deterministic checkers (now with the render's facts).
   progress({ phase: "analyse", message: "Running 10 checkers and ranking findings…" });
-  let findings = rankFindings(runAllCheckers(pages, renders));
+  const findings = rankFindings(runAllCheckers(pages, renders));
 
-  const pageIndex: PageRef[] = pages
-    .filter((p) => !p.unreachable)
-    .slice(0, 60)
-    .map((p) => ({ url: p.url, title: p.title ? p.title.slice(0, 200) : null }));
-
-  // 6. Investigate: the agent digs into the top findings with read-only
-  // tools (shared fetcher, budget and token budget). Without a model,
-  // the old deterministic follow-up runs instead.
-  let investigation: Investigation | null = null;
-  if (callToolModel && findings.some((f) => f.severity !== "minor") && !outOfTime()) {
-    progress({ phase: "investigate", message: "Investigating the top findings…" });
-    phaseStart = Date.now();
-    try {
-      investigation = await investigateFindings(
-        findings,
-        {
-          storeOrigin: base.origin,
-          fetcher,
-          pageIndex,
-          crawled: new Map(pages.map((p) => [normalizeHref(p.url), p])),
-        },
-        callToolModel,
-        deps.signal,
-      );
-    } catch (err) {
-      if (err instanceof CancelledError) throw err;
-      warnings.push("The investigation step failed — findings are unaffected.");
-    }
-    timings.push({ phase: "investigate", ms: Date.now() - phaseStart });
-  } else await followUpBrokenClusters();
+  // 6. Swarm wave 2: findings only the render produced (JS errors, speed,
+  // mobile) — in parallel with the summary and the fix drafts.
+  let wave2: Promise<{ inv: Investigation | null; findings: Finding[] }> | null = null;
+  if (callToolModel && !outOfTime()) {
+    const renderOnly = (f: Finding) => !tier1Keys.has(findingKey(f));
+    if (findings.some((f) => f.severity !== "minor" && renderOnly(f))) wave2 = startSwarmWave(2, findings, renderOnly);
+  }
+  if (!callToolModel) await followUpBrokenClusters();
+  if (wave1 || wave2) progress({ phase: "investigate", message: "Specialist agents finishing their investigation · writing the summary…" });
 
   async function followUpBrokenClusters() {
-  // A broken-link cluster (3+ on one page) gets up to 2 redirect
-  // follows to find where the links actually land.
-  const brokenByPage = new Map<string, string[]>();
-  for (const page of pages) {
-    const broken = page.links.filter((l) => l.internal && l.ok === false).map((l) => l.href);
-    if (broken.length >= 3) brokenByPage.set(page.url, broken.slice(0, 2));
-  }
-  for (const [pageUrl, links] of brokenByPage) {
-    for (const href of links) {
-      try {
-        const res = await fetcher.fetch(href, { redirect: "follow" });
-        if (res.url !== href) {
-          warnings.push(`Broken link on ${pageUrl} redirects to ${res.url} (HTTP ${res.status}).`);
+    // A broken-link cluster (3+ on one page) gets up to 2 redirect
+    // follows to find where the links actually land.
+    const brokenByPage = new Map<string, string[]>();
+    for (const page of pages) {
+      const broken = page.links.filter((l) => l.internal && l.ok === false).map((l) => l.href);
+      if (broken.length >= 3) brokenByPage.set(page.url, broken.slice(0, 2));
+    }
+    for (const [pageUrl, links] of brokenByPage) {
+      for (const href of links) {
+        try {
+          const res = await fetcher.fetch(href, { redirect: "follow" });
+          if (res.url !== href) {
+            warnings.push(`Broken link on ${pageUrl} redirects to ${res.url} (HTTP ${res.status}).`);
+          }
+        } catch {
+          // Still broken — the finding already says so.
         }
-      } catch {
-        // Still broken — the finding already says so.
       }
     }
   }
-  }
 
-  // 7. Synthesize (or raw-findings mode when the model is down).
-  phaseStart = Date.now();
-  progress({ phase: "analyse", message: callModel ? "Writing the plain-language summary…" : "Preparing the report…" });
-  let synthesis: Synthesis;
-  if (callModel) {
-    try {
-      synthesis = await synthesizeFindings(findings, callModel);
-    } catch {
-      warnings.push("AI synthesis failed — showing raw findings.");
+  // 7 + 8. Synthesize (or raw-findings mode) and draft fixes, at the same time.
+  const synthesize = async (): Promise<Synthesis> => {
+    const start = Date.now();
+    let synthesis: Synthesis;
+    if (callModel) {
+      try {
+        synthesis = await synthesizeFindings(findings, callModel);
+      } catch {
+        warnings.push("AI synthesis failed — showing raw findings.");
+        synthesis = rawSynthesis(findings);
+      }
+    } else {
       synthesis = rawSynthesis(findings);
     }
-  } else {
-    synthesis = rawSynthesis(findings);
-  }
-
-  timings.push({ phase: "synthesize", ms: Date.now() - phaseStart });
-
-  // 8. Propose fixes for the top fixable findings.
-  progress({ phase: "analyse", message: "Drafting fixes…" });
-  phaseStart = Date.now();
-  const fixes = await generateFixes(findings, pages, callModel);
-  timings.push({ phase: "fixes", ms: Date.now() - phaseStart });
+    timings.push({ phase: "synthesize", ms: Date.now() - start });
+    return synthesis;
+  };
+  const draftFixes = async () => {
+    const start = Date.now();
+    const out = await generateFixes(findings, pages, callModel);
+    timings.push({ phase: "fixes", ms: Date.now() - start });
+    return out;
+  };
+  const awaitSwarm = async () => {
+    const waves = await Promise.all([wave1, wave2].filter((w): w is NonNullable<typeof w> => !!w));
+    if (waves.length > 0) timings.push({ phase: "investigate", ms: Date.now() - swarm.startedAt });
+    return mergeWaves(waves, findings);
+  };
+  if (!wave1 && !wave2) progress({ phase: "analyse", message: callModel ? "Writing the summary and drafting fixes…" : "Preparing the report…" });
+  const [synthesis, fixes, investigation] = await Promise.all([synthesize(), draftFixes(), awaitSwarm()]);
+  checkCancelled();
   timings.push({ phase: "total", ms: Date.now() - startedMs });
 
   return {
